@@ -7,8 +7,13 @@ gate stays.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
-from sglang.srt.mem_cache.kv_cache_builder import swa_gates_tree_prefix_match
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.kv_cache_builder import (
+    swa_gates_tree_prefix_match,
+    validate_decode_radix_cache,
+)
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -59,6 +64,24 @@ class TestDecodeRadixSwaGate(CustomTestCase):
                 disaggregation_decode_enable_radix_cache=False,
             )
         )
+
+    def test_deepseek_paged_decode_hicache_requires_shared_full_page_indices(self):
+        pool = DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool)
+        pool._unified_kv = False
+        options = dict(
+            model_config=SimpleNamespace(
+                is_compressed_kv_arch=True, is_hybrid_swa_compress=False
+            ),
+            token_to_kv_pool=pool,
+            is_hybrid_swa=True,
+        )
+        with patch("sglang.srt.mem_cache.kv_cache_builder.is_npu", return_value=False):
+            validate_decode_radix_cache(**options, enable_hierarchical_cache=True)
+            with self.assertRaisesRegex(ValueError, "requires the unified KV layout"):
+                validate_decode_radix_cache(**options, enable_hierarchical_cache=False)
+        with patch("sglang.srt.mem_cache.kv_cache_builder.is_npu", return_value=True):
+            with self.assertRaisesRegex(ValueError, "incompatible"):
+                validate_decode_radix_cache(**options, enable_hierarchical_cache=True)
 
 
 if __name__ == "__main__":

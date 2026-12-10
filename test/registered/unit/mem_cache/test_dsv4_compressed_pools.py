@@ -408,6 +408,7 @@ class TestV41KVPoolLayouts(CustomTestCase):
         draft = self.make_pool([0, 0], [], KVLayout.V41)
         params = SimpleNamespace(
             page_size=PAGE_SIZE,
+            decode_swa_from_prefill=False,
             token_to_kv_pool_allocator=SimpleNamespace(
                 swa_attn_allocator=SimpleNamespace(
                     alloc=lambda n: None, free=lambda indices: None
@@ -466,6 +467,7 @@ class TestV41KVPoolLayouts(CustomTestCase):
         draft = self.make_pool([0, 0], [], KVLayout.V41)
         params = SimpleNamespace(
             page_size=PAGE_SIZE,
+            decode_swa_from_prefill=False,
             token_to_kv_pool_allocator=SimpleNamespace(
                 swa_attn_allocator=SimpleNamespace(
                     alloc=lambda n: None, free=lambda indices: None
@@ -518,6 +520,7 @@ class TestV41KVPoolLayouts(CustomTestCase):
         draft = self.make_pool([0, 0], [], KVLayout.V4)
         params = SimpleNamespace(
             page_size=PAGE_SIZE,
+            decode_swa_from_prefill=False,
             token_to_kv_pool_allocator=SimpleNamespace(
                 swa_attn_allocator=SimpleNamespace(
                     alloc=lambda n: None, free=lambda indices: None
@@ -561,6 +564,68 @@ class TestV41KVPoolLayouts(CustomTestCase):
         self.assertEqual(
             reserve.call_args.kwargs["sidecar_draft_swa_layer_bytes"],
             [2 * draft_page_bytes] * draft_layers,
+        )
+
+    def test_pd_decode_host_budget_counts_only_reusable_v41_prefix_pages(self):
+        """The fixed budget pays for physical KV/index rows, not the PD window."""
+        from sglang.srt.mem_cache.hicache_auto_size import _estimate_hicache_bytes
+        from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
+        from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
+        from sglang.srt.mem_cache.pool_host.base import host_memory_budget_scope
+
+        pool = self.make_pool([0, 2, 1], [1, 2], KVLayout.V41)
+        draft = self.make_pool([0], [], KVLayout.V41)
+        params = SimpleNamespace(
+            page_size=PAGE_SIZE,
+            decode_swa_from_prefill=True,
+            token_to_kv_pool_allocator=SimpleNamespace(
+                size_full=FULL_SIZE, get_kvcache=lambda: pool
+            ),
+            mtp_draft_device_pools=(draft,),
+            sidecar_draft_device_pools=(draft,),
+            tp_cache_group=None,
+            attn_cp_cache_group=None,
+            attn_tp_cache_group=None,
+            pp_cache_group=None,
+        )
+        memory = SimpleNamespace(
+            hicache_size=0.001,
+            hicache_ratio=2.0,
+            hicache_mem_layout="layer_first",
+            hicache_write_policy="write_through",
+            hicache_io_backend="kernel",
+            hicache_host_memory_mode="cache",
+        )
+        with (
+            host_memory_budget_scope(2_000_000),
+            patch.object(assembler, "get_memory", return_value=memory),
+            patch.object(assembler, "_get_allocator_type", return_value="default"),
+            patch.object(
+                assembler,
+                "DeepSeekV4PagedHostPool",
+                partial(DeepSeekV4PagedHostPool, pin_memory=False),
+            ),
+            patch.object(assembler, "HybridCacheController"),
+        ):
+            group, _ = assembler.build_deepseek_v4_hicache_stack(
+                params=params,
+                kvcache=pool,
+                load_cache_event=None,
+                storage_backend=None,
+            )
+        self.assertNotIn(PoolName.SWA, group.entry_map)
+        self.assertIn(PoolName.DEEPSEEK_V4_C1_INDEXER, group.entry_map)
+        self.assertIn(PoolName.DEEPSEEK_V4_C2_INDEXER, group.entry_map)
+        num_pages = group.get_pool(PoolName.KV).size // PAGE_SIZE
+        page_bytes = sum(
+            buffer[0].nbytes
+            for entry in group.entries
+            if not entry.is_primary_index_anchor
+            for buffer in entry.host_pool.device_buffers
+        )
+        self.assertEqual(num_pages, 1_000_000 // page_bytes)
+        self.assertEqual(
+            _estimate_hicache_bytes(params, None), FULL_SIZE // PAGE_SIZE * page_bytes
         )
 
     def test_draft_swa_sidecar_moves_whole_v41_pages(self):

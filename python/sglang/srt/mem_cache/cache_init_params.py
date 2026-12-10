@@ -59,9 +59,12 @@ class CacheInitParams:
     chunked_prefill_size: Optional[int] = None
 
     sliding_window_size: Optional[int] = None
-    # False when tree nodes do not own the SWA state (a per-request SWA ring, or a
-    # paged SWA pool only a draft uses), so it must not gate prefix matching.
+    # False when prefix reuse can rely on a request-owned or freshly transferred
+    # window instead of the tree's SWA values.
     swa_gates_prefix_match: bool = True
+    # PD supplies the window and compressor state. The tree still owns device
+    # SWA slots, while HiCache stores only the reusable prefix pages.
+    decode_swa_from_prefill: bool = dataclasses.field(default=False, kw_only=True)
     decoder_swa_bounded_replay: bool = False
 
     # The prefix tree's slots in drive order; the KV storage supplies them.

@@ -193,6 +193,7 @@ def maybe_register_hicache_draft(
     *,
     tree_cache,
     draft_plan: HiCacheDraftPlan,
+    decode_swa_from_prefill: bool = False,
 ) -> None:
     if draft_plan.mode == HiCacheDraftMode.FUSED:
         from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
@@ -209,6 +210,11 @@ def maybe_register_hicache_draft(
         )
         return
     if draft_plan.mode != HiCacheDraftMode.SIDECAR:
+        return
+    if decode_swa_from_prefill and all(
+        isinstance(pool, DeepSeekV4TokenToKVPool) for pool in draft_plan.device_pools
+    ):
+        # PD transfers the DeepSeek draft's SWA window along with the target's.
         return
 
     if not isinstance(tree_cache, UnifiedRadixCache):
@@ -372,6 +378,12 @@ def swa_gates_tree_prefix_match(token_to_kv_pool_allocator, token_to_kv_pool) ->
     return not decode_caps_match_below_swa_tail
 
 
+def _supports_deepseek_decode_hicache(token_to_kv_pool: object) -> bool:
+    # NPU has an independent C128 component. GPU compressed pages share FULL
+    # indices and can be restored as sidecars of the prefix.
+    return isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool) and not is_npu()
+
+
 def validate_decode_radix_cache(
     *,
     model_config: ModelConfig,
@@ -382,24 +394,28 @@ def validate_decode_radix_cache(
     """Reject decode-side radix cache on KV layouts its prefix reuse cannot serve.
 
     SWA models go through the unified tree, whose component pools preserve the
-    full-attention prefix while the SWA window is transferred fresh. Hybrid
+    full-attention prefix while the SWA window is transferred fresh. DeepSeek
+    GPU pools can also restore that prefix from HiCache. Hybrid
     SSM/KDA uses UnifiedRadixCache's Mamba component (match + lock + CoW), the
     same path as colocated serving.
     """
     if not is_hybrid_swa:
         return
-    if enable_hierarchical_cache:
+    deepseek_decode_hicache = (
+        enable_hierarchical_cache
+        and _supports_deepseek_decode_hicache(token_to_kv_pool)
+    )
+    if enable_hierarchical_cache and not deepseek_decode_hicache:
         raise ValueError(
             "--disaggregation-decode-enable-radix-cache with sliding "
             "window attention (SWA) models currently supports only "
             "device-resident cache and is incompatible with "
             "--enable-hierarchical-cache."
         )
-    # DeepSeek-V4 qualifies only on the unified KV layout (bf16 or fp8 rows): its
-    # SWA ring and c128 state are request-scoped and always transferred whole, so
-    # the tree shares only the compressed full-attention pages.
-    if getattr(model_config, "is_compressed_kv_arch", False) and not getattr(
-        token_to_kv_pool, "_unified_kv", False
+    # For device-only reuse, keep the unified layout requirement. The
+    # prefix-only HiCache path also supports paged DeepSeek GPU pools.
+    if getattr(model_config, "is_compressed_kv_arch", False) and not (
+        deepseek_decode_hicache or getattr(token_to_kv_pool, "_unified_kv", False)
     ):
         raise ValueError(
             "--disaggregation-decode-enable-radix-cache with DeepSeek-V4 "
@@ -481,8 +497,18 @@ def build_kv_cache(
         sliding_window_size, draft_window_reaches
     )
     mtp_draft_device_pools = tp_worker.model_runner.mtp_draft_device_pools
-    swa_gates_prefix_match = swa_gates_tree_prefix_match(
-        token_to_kv_pool_allocator, token_to_kv_pool
+    decode_radix = (
+        get_disagg().disaggregation_mode == "decode"
+        and get_disagg().disaggregation_decode_enable_radix_cache
+    )
+    decode_swa_from_prefill = (
+        decode_radix
+        and enable_hierarchical_cache
+        and _supports_deepseek_decode_hicache(token_to_kv_pool)
+    )
+    swa_gates_prefix_match = (
+        not decode_swa_from_prefill
+        and swa_gates_tree_prefix_match(token_to_kv_pool_allocator, token_to_kv_pool)
     )
 
     retraction_backup = resolve_decode_retraction_backup(tp_worker=tp_worker)
@@ -496,10 +522,7 @@ def build_kv_cache(
             "Transformers backend to avoid multimodal prefix-cache mismatches."
         )
 
-    if (
-        get_disagg().disaggregation_decode_enable_radix_cache
-        and get_disagg().disaggregation_mode == "decode"
-    ):
+    if decode_radix:
         validate_decode_radix_cache(
             model_config=model_config,
             token_to_kv_pool=token_to_kv_pool,
@@ -549,6 +572,7 @@ def build_kv_cache(
         chunked_prefill_size=effective_chunked_prefill_size,
         sliding_window_size=sliding_window_size,
         swa_gates_prefix_match=swa_gates_prefix_match,
+        decode_swa_from_prefill=decode_swa_from_prefill,
         mtp_draft_device_pools=mtp_draft_device_pools,
         mtp_draft_mamba_pools=tp_worker.model_runner.mtp_draft_mamba_pools,
         sidecar_draft_device_pools=(
@@ -594,6 +618,7 @@ def build_kv_cache(
             maybe_register_hicache_draft(
                 tree_cache=tree_cache,
                 draft_plan=hicache_draft_plan,
+                decode_swa_from_prefill=decode_swa_from_prefill,
             )
 
     if retraction_backup == "host_pool":

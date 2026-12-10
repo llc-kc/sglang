@@ -2,6 +2,7 @@
 
 import unittest
 from array import array
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -22,7 +23,12 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.events import KVCacheEventRecorder, KvEventLoraNames
 from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheFile,
     HiCacheStorage,
+    HiCacheStorageConfig,
+    PoolHitPolicy,
+    PoolName,
+    SidecarPoolSpec,
 )
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -84,6 +90,7 @@ def _decode_probe(page_size, kv_events, batch_exists, consumes_kv_hints=True):
     cache._all_reduce_attn_groups = Mock()
     cache.prefix_device_indices = lambda req: torch.arange(page_size)
     cache.hicache_storage_pass_prefix_keys = False
+    cache.sidecar_pool_specs = []
     cache.is_backuped = lambda node: True
 
     controller = HybridCacheController.__new__(HybridCacheController)
@@ -101,6 +108,47 @@ def _decode_probe(page_size, kv_events, batch_exists, consumes_kv_hints=True):
 
 
 class TestDecodeHiCacheTreeCore(CustomTestCase):
+    def test_decode_probe_stops_at_missing_compressed_index_page(self):
+        """A KV marker and compressed page cannot satisfy a missing index page."""
+        page = 4
+        tokens = array("q", range(2 * page))
+        keys = get_storage_hash_str(RadixKey(tokens), page_size=page)
+        cache, _ = _decode_probe(page, None, None)
+        cache.sidecar_pool_specs = [
+            SidecarPoolSpec(
+                pool_name=name,
+                indices_from_pool=PoolName.KV,
+                hit_policy=PoolHitPolicy.ALL_PAGES,
+            )
+            for name in (PoolName.DEEPSEEK_V4_C2, PoolName.DEEPSEEK_V4_C2_INDEXER)
+        ]
+        with TemporaryDirectory() as directory:
+            backend = HiCacheFile(
+                HiCacheStorageConfig(
+                    tp_rank=0,
+                    tp_size=1,
+                    pp_rank=0,
+                    pp_size=1,
+                    attn_cp_rank=0,
+                    attn_cp_size=1,
+                    is_mla_model=True,
+                    enable_storage_metrics=False,
+                    is_page_first_layout=True,
+                    model_name="dsv41",
+                    extra_config={"file_storage_path": directory},
+                )
+            )
+            cache.cache_controller.storage_backend = backend
+            data = torch.zeros(1, dtype=torch.uint8)
+            for key in keys:
+                self.assertTrue(backend.set(key, data))
+                self.assertTrue(backend.set(f"{key}.{PoolName.DEEPSEEK_V4_C2}", data))
+            indexer = PoolName.DEEPSEEK_V4_C2_INDEXER
+            self.assertTrue(backend.set(f"{keys[0]}.{indexer}", data))
+            self.assertEqual(cache.query_storage_hit_length(1, tokens), page)
+            self.assertTrue(backend.set(f"{keys[1]}.{indexer}", data))
+            self.assertEqual(cache.query_storage_hit_length(1, tokens), 2 * page)
+
     def test_appended_image_uses_prefills_storage_pages_only_for_same_prefix(self):
         page = 4
 

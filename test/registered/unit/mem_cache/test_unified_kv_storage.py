@@ -249,6 +249,7 @@ class TestHostSizing(CustomTestCase):
                 params = SimpleNamespace(
                     token_to_kv_pool_allocator=allocator,
                     req_to_token_pool=getattr(bundle, "req_to_token_pool", None),
+                    decode_swa_from_prefill=False,
                     mtp_draft_device_pools=(),
                 )
                 by_plan = sizing._estimate_hicache_bytes(params, None)

@@ -96,6 +96,14 @@ def _estimate_hicache_bytes(
     """Device bytes whose host mirrors scale with the HiCache ratio."""
     # Every token KV view the pool routes to, and the recurrent state beside it.
     pool = params.token_to_kv_pool_allocator.get_kvcache()
+    if params.decode_swa_from_prefill:
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+            deepseek_v4_prefix_page_bytes,
+        )
+
+        full_size = params.token_to_kv_pool_allocator.size_full
+        pages = (full_size + params.page_size - 1) // params.page_size
+        return pages * deepseek_v4_prefix_page_bytes(params, pool)
     if not (isinstance(pool, _SIZEABLE_POOLS) or _sub_pool_views(pool)):
         raise ValueError(
             f"HiCache auto-sizing does not support {type(pool).__name__}; "
@@ -146,7 +154,9 @@ def auto_size_hicache(
         )
         * fraction
     )
-    ratio = min(requested, budget * (1 - _ALLOCATION_SLACK_FRACTION) / device_bytes)
+    ratio = requested
+    if device_bytes:
+        ratio = min(requested, budget * (1 - _ALLOCATION_SLACK_FRACTION) / device_bytes)
     # One collective before any pool is built: PP stages own different pool
     # counts, so a per-pool collective could deadlock.
     if torch.distributed.is_initialized():

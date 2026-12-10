@@ -3117,6 +3117,12 @@ class UnifiedRadixCache(BasePrefixCache):
             prefetch_key,
             last_hash,
             prefix_keys,
+            # For DeepSeek the KV anchor is logical. Its physical storage
+            # objects belong to the KV-derived sidecars.
+            pool_transfers=self._build_sidecar_transfers(
+                CacheTransferPhase.PREFETCH, PoolTransfer(name=PoolName.KV), {}
+            )
+            or None,
             storage_read_metadata=self._storage_read_metadata(
                 kv_hints, prefetch_key, matched_prefix_tokens, last_hash, media_identity
             ),
