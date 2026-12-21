@@ -4086,6 +4086,9 @@ class Scheduler(
             self._add_request_to_queue(req)
             return
 
+        if (self._lacks_decode_peer(req)):
+            req.sampling_params.max_new_tokens=1
+
         if self._lacks_decode_peer(req) and req.sampling_params.max_new_tokens not in (
             0,
             1,
