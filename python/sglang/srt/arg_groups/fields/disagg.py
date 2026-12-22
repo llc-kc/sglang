@@ -153,6 +153,13 @@ class Disagg(msgspec.Struct):
     optimistic_prefill_attempts: A[
         int, "Number of optimistic prefill forward passes that skip the bootstrap wait."
     ] = 0
+    dsv41_encoder_only_prefill: A[
+        bool,
+        "Enable asymmetric DeepSeek-V4.1 PD on both Mooncake servers. Prefill "
+        "loads the encoder and boundary KV projections. Decode receives prefix "
+        "KV and encoder SWA, runs the final 128 or 129 tokens (or the entire "
+        "short prompt) through the full model and samples the first token.",
+    ] = False
 
     # -------------------------------------------------------------------------
     # Encode prefill disaggregation

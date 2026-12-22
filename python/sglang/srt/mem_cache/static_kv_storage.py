@@ -1011,7 +1011,10 @@ def _static_state_entries(
     draft's state rides in the target's entries where the pool family shares
     them."""
     from sglang.srt.disaggregation.base.conn import StateType
-    from sglang.srt.disaggregation.utils import remap_draft_layer_ids
+    from sglang.srt.disaggregation.utils import (
+        dsv41_encoder_only_prefill_enabled,
+        remap_draft_layer_ids,
+    )
     from sglang.srt.hardware_backend.npu.memory_pool_npu import (
         NPUMHATokenToKVPool,
         NPUMLATokenToKVPool,
@@ -1100,7 +1103,17 @@ def _static_state_entries(
                 layer_ids=token_to_kv_pool.get_dense_kv_state_layer_ids(),
             )
     elif hasattr(token_to_kv_pool, "get_state_buf_infos"):
-        data_ptrs, data_lens, item_lens = token_to_kv_pool.get_state_buf_infos()
+        encoder_only = (
+            isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
+            and dsv41_encoder_only_prefill_enabled()
+        )
+        if encoder_only:
+            # Only layers before the last KV source read transferred SWA.
+            data_ptrs, data_lens, item_lens = token_to_kv_pool.get_state_buf_infos(
+                swa_layer_end=max(token_to_kv_pool.kv_source_layers)
+            )
+        else:
+            data_ptrs, data_lens, item_lens = token_to_kv_pool.get_state_buf_infos()
 
         router = token_to_kv_pool.layer_router
         has_window_sub_pool = router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None
@@ -1153,7 +1166,9 @@ def _static_state_entries(
                         ring_lens,
                         ring_item_lens,
                     )
-            if hasattr(token_to_kv_pool, "get_request_state_buf_infos"):
+            if not encoder_only and hasattr(
+                token_to_kv_pool, "get_request_state_buf_infos"
+            ):
                 c128_ptrs, c128_lens, c128_item_lens = (
                     token_to_kv_pool.get_request_state_buf_infos()
                 )

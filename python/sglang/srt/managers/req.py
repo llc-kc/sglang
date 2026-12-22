@@ -394,6 +394,8 @@ class Req(ReqDllmMixin):
         self.full_untruncated_fill_ids = array("q")
         # This round extends fill ids [prefix_len, extend_end).
         self.extend_end: Optional[int] = None
+        # End of the received encoder prefix until decode runs the prompt tail.
+        self.dsv41_tail_start: Optional[int] = None
         self.dllm_initialized: bool = False
 
         self.session = session
