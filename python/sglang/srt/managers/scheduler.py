@@ -1828,7 +1828,10 @@ class Scheduler(
         draft_token_to_kv_pool = None
         corrector_context = None
         corrector_on_wire = False
-        if self.draft_worker is not None:
+        if (
+            self.draft_worker is not None
+            and not get_disagg().dsv41_encoder_only_prefill
+        ):
             if get_spec().speculative_dflash_draft_kv_ring:
                 draft_kv_ring = self.draft_worker.draft_kv_ring
             else:
@@ -4461,6 +4464,10 @@ class Scheduler(
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
+            if get_disagg().dsv41_encoder_only_prefill and not (
+                self.prepare_dsv41_encoder_only_req(req)
+            ):
+                return
             self._prefetch_kvcache(req)
             self.disagg_prefill_bootstrap_queue.add(
                 req, self.model_config.num_key_value_heads

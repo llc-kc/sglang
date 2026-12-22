@@ -430,6 +430,14 @@ def discard_kv_cache_backup(req: Req, tree_cache: BasePrefixCache) -> None:
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
     """Give the request's kv row back; with ``checkpoint`` the tree first keeps
     what it can key."""
+    # An aborted empty PD handoff reserved a row for the transfer, but
+    # has no pages to checkpoint or free until the first tail extend.
+    if getattr(req, "dsv41_tail_start", None) == 0 and req.kv.holds_kv:
+        assert req.kv.is_kv_released
+        kv_storage_of(
+            tree_cache.req_to_token_pool, tree_cache.token_to_kv_pool_allocator
+        ).release_row(req)
+        return
     assert (not req.kv.holds_kv) == req.kv.is_kv_released
     # A mamba-capable cache may alloc mamba state before alloc KV cache
     if not req.kv.holds_kv:
