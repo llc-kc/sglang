@@ -134,6 +134,7 @@ from sglang.srt.model_loader.weight_utils import (
     initialize_capture_safe_weights,
     initialize_dummy_weights,
     instanttensor_weights_iterator,
+    layered_safetensors_weights_iterator,
     maybe_add_mtp_safetensors,
     multi_thread_pt_weights_iterator,
     np_cache_weights_iterator,
@@ -770,7 +771,24 @@ class DefaultModelLoader(BaseModelLoader):
             tuple(hf_weights_files),
         )
 
-        if self.load_config.load_format == LoadFormat.NPCACHE:
+        if envs.SGLANG_FLASHINFER_MEGAMOE_CPU_EXPERTS.get():
+            if (
+                not use_safetensors
+                or self.load_config.load_format
+                not in (LoadFormat.AUTO, LoadFormat.SAFETENSORS)
+                or source.prefix
+                or self.load_config.draft_model_idx is not None
+            ):
+                raise ValueError(
+                    "Hybrid MegaMoE layered loading requires a native safetensors "
+                    "checkpoint with --load-format auto or safetensors"
+                )
+            logger.info(
+                "Hybrid MegaMoE: using layer-ordered mmap reader instead of "
+                "multithreaded shard loading and checkpoint prefetch"
+            )
+            weights_iterator = layered_safetensors_weights_iterator(hf_weights_files)
+        elif self.load_config.load_format == LoadFormat.NPCACHE:
             # Currently np_cache only support *.bin checkpoints
             assert use_safetensors is False
             weights_iterator = np_cache_weights_iterator(
@@ -1257,6 +1275,8 @@ class DefaultModelLoader(BaseModelLoader):
         if QuantizedRLModelLoader.is_reload_scenario(model):
             return
         for module, quant_method in _modules_with_quant_method(model):
+            if getattr(module, "hybrid_weights_prepared", False):
+                continue
             # When quant methods need to process weights after loading
             # (for repacking, quantizing, etc), they expect parameters
             # to be on the global target device. This scope is for the
@@ -4531,6 +4551,13 @@ def get_model_loader(
     load_config: LoadConfig, model_config: Optional[ModelConfig] = None
 ) -> BaseModelLoader:
     """Get a model loader based on the load format."""
+
+    if envs.SGLANG_FLASHINFER_MEGAMOE_CPU_EXPERTS.get() and (
+        load_config.load_format not in (LoadFormat.AUTO, LoadFormat.SAFETENSORS)
+    ):
+        raise ValueError(
+            "Hybrid MegaMoE layered loading requires --load-format auto or safetensors"
+        )
 
     if load_config.load_format == LoadFormat.DUMMY:
         return DummyModelLoader(load_config)

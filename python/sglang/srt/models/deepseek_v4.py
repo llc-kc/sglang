@@ -5712,6 +5712,13 @@ class DeepseekV4ForCausalLM(
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
+        hybrid_loader = None
+        if envs.SGLANG_FLASHINFER_MEGAMOE_CPU_EXPERTS.get():
+            from sglang.srt.layers.moe.hybrid_megamoe import HybridLayerWeightLoader
+
+            if is_nextn:
+                raise ValueError("Hybrid MegaMoE layered loading does not support MTP")
+            hybrid_loader = HybridLayerWeightLoader(self)
 
         if is_nextn:
             if hasattr(self.config, "num_nextn_predict_layers"):
@@ -5795,7 +5802,9 @@ class DeepseekV4ForCausalLM(
                         "a supported fp8-quantized wo_a."
                     )
                 try:
-                    use_async_loading = should_async_load(loaded_weight)
+                    use_async_loading = (
+                        hybrid_loader is None and should_async_load(loaded_weight)
+                    )
 
                     name = remap_weight_name_to_dpsk_hf_format(
                         name,
@@ -5911,6 +5920,15 @@ class DeepseekV4ForCausalLM(
                                 skip_unmaterialized_expert_param = True
                                 continue
                             param = params_dict[resolved_name]
+                            if hybrid_loader is not None and hybrid_loader.load(
+                                param,
+                                loaded_weight,
+                                resolved_name,
+                                shard_id=shard_id,
+                                expert_id=expert_id,
+                            ):
+                                loaded_params.add(resolved_name)
+                                break
                             weight_loader = param.weight_loader
                             maybe_executor_submit(
                                 executor=executor,
@@ -6067,6 +6085,9 @@ class DeepseekV4ForCausalLM(
 
             for future in concurrent.futures.as_completed(futures):
                 future.result()
+
+        if hybrid_loader is not None:
+            hybrid_loader.finish()
 
         assert len(cache_compressor_weight) == 0
         assert len(cache_wqkv_a_weight) == 0, cache_wqkv_a_weight.keys()

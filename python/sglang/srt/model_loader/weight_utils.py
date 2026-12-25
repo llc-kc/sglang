@@ -1395,6 +1395,41 @@ def _drop_file_cache_after_load(path: str) -> None:
             os.close(fd)
 
 
+def layered_safetensors_weights_iterator(
+    hf_weights_files: List[str],
+) -> Generator[Tuple[str, torch.Tensor], None, None]:
+    """Read checkpoint metadata first, then yield complete layers in numeric order.
+
+    A layer can span multiple shards and a shard can contain multiple layers.
+    Do not hold tensors or prefetch whole checkpoint files across layers.
+    Native DeepSeek and HF layer naming are both supported.
+    """
+    layers = collections.defaultdict(lambda: collections.defaultdict(list))
+    for path in hf_weights_files:
+        with safetensors.safe_open(path, framework="pt", device="cpu") as f:
+            for name in f.keys():
+                match = re.match(r"^(?:model\.)?layers\.(\d+)\.", name)
+                group = int(match.group(1)) if match else -1
+                layers[group][path].append(name)
+
+    remaining = collections.Counter(
+        path for files in layers.values() for path in files
+    )
+    enable_tqdm = (
+        not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+    )
+    for layer_id in tqdm(
+        sorted(layers), desc="Loading Hybrid MegaMoE layers", disable=not enable_tqdm
+    ):
+        for path, names in layers[layer_id].items():
+            with safetensors.safe_open(path, framework="pt", device="cpu") as f:
+                for name in sorted(names):
+                    yield name, f.get_tensor(name)
+            remaining[path] -= 1
+            if remaining[path] == 0:
+                _drop_file_cache_after_load(path)
+
+
 def safetensors_weights_iterator(
     hf_weights_files: List[str],
     disable_mmap: bool = False,
