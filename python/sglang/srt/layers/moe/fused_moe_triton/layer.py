@@ -3,6 +3,7 @@
 # Adapted from https://github.com/vllm-project/vllm/blob/a6221a144af772fd1a68fe7e627935dc53e81738/vllm/model_executor/layers/fused_moe/layer.py
 
 import logging
+from contextlib import nullcontext
 from enum import Enum
 from functools import cached_property
 from typing import Dict, List, Optional, Tuple
@@ -646,20 +647,51 @@ class FusedMoE(torch.nn.Module):
         )
         self.supports_deferred_finalize = False
 
-        self.quant_method.create_weights(
-            layer=self,
-            num_experts=self.num_local_experts,
-            hidden_size=hidden_size,
-            intermediate_size_per_partition=self.intermediate_size_per_partition,
-            params_dtype=params_dtype,
-            weight_loader=(
-                self.weight_loader
-                if not use_weight_loader_fused
-                else self.weight_loader_fused
-            ),
-            with_bias=with_bias,
-            moe_intermediate_size=intermediate_size,
-        )
+        self.hybrid_placement = None
+        count = envs.SGLANG_FLASHINFER_MEGAMOE_CPU_EXPERTS.get()
+        if count:
+            from sglang.srt.layers.moe.hybrid_megamoe import placement
+
+            if (
+                not get_moe_a2a_backend().is_flashinfer_megamoe()
+                or num_experts != 384
+                or num_fused_shared_experts
+                or use_weight_loader_fused
+                or not getattr(self.quant_method, "is_fp4_expert", False)
+            ):
+                raise ValueError(
+                    "Hybrid MegaMoE requires 384 routed FP4 experts and flashinfer_megamoe"
+                )
+            if (
+                get_parallel().tp_size != 4
+                or get_parallel().attn_dp_size != 4
+                or self.moe_ep_size != 4
+                or self.moe_tp_size != 1
+            ):
+                raise ValueError("Hybrid MegaMoE requires TP4 / attention DP4 / EP4")
+            self.hybrid_placement = placement(
+                self.moe_ep_size,
+                count,
+                layer_id,
+                envs.SGLANG_FLASHINFER_MEGAMOE_PLACEMENT.get(),
+            )
+
+        # Stage one layer at a time via device_loading_context during post-load.
+        with torch.device("cpu") if count else nullcontext():
+            self.quant_method.create_weights(
+                layer=self,
+                num_experts=self.num_local_experts,
+                hidden_size=hidden_size,
+                intermediate_size_per_partition=self.intermediate_size_per_partition,
+                params_dtype=params_dtype,
+                weight_loader=(
+                    self.weight_loader
+                    if not use_weight_loader_fused
+                    else self.weight_loader_fused
+                ),
+                with_bias=with_bias,
+                moe_intermediate_size=intermediate_size,
+            )
 
         _validate_gluon_quant_method(self, self.quant_method)
         self.quant_method.create_moe_runner(self, self.moe_runner_config)
@@ -1318,6 +1350,14 @@ class FusedMoE(torch.nn.Module):
         global_expert_location_metadata = (
             get_global_expert_location_metadata() if self.uses_expert_location else None
         )
+        if getattr(self, "hybrid_placement", None) is not None:
+            if global_expert_location_metadata is not None:
+                mapping = global_expert_location_metadata.physical_to_logical_map_cpu
+                if mapping[self.layer_id, expert_id].item() != expert_id:
+                    raise ValueError(
+                        "Hybrid placement requires trivial expert location"
+                    )
+            expert_id = self.hybrid_placement[expert_id]
         if global_expert_location_metadata is None:
             if not getattr(param, "_sglang_require_global_experts", False):
                 expert_id = self._map_global_expert_id_to_local_expert_id(expert_id)

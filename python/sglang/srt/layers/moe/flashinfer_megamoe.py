@@ -561,6 +561,14 @@ def prepare_fp4_moe_weights_for_flashinfer_megamoe(
     ):
         raise ValueError("FlashInfer DeepGEMM MegaMOE only supports gated SiLU.")
     _init_flashinfer_megamoe_layer_state(layer)
+    if getattr(layer, "hybrid_placement", None) is not None:
+        from sglang.srt.layers.moe.hybrid_megamoe import HybridMegaMoE, prepare_hybrid
+
+        if not _uses_sm120_cake():
+            raise ValueError("Hybrid MegaMoE requires SM120")
+        layer._flashinfer_megamoe_layer = prepare_hybrid(layer)
+        layer._flashinfer_megamoe_forward = HybridMegaMoE.forward
+        return
     if _uses_sm120_cake():
         _prepare_sm120_cake_weights(layer)
         return
