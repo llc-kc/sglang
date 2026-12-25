@@ -3092,7 +3092,6 @@ class DeepseekV4AttnBackend(
     def _use_sparse_prefill(
         self, forward_batch: ForwardBatch, *, num_qo_tokens: int
     ) -> bool:
-
         cp_active = is_cp_active(forward_batch)
         cp_sparse_prefill = (
             cp_active
@@ -4589,6 +4588,41 @@ class DeepseekV4AttnBackend(
             swa_topk_lengths = match_num_queries(swa_topk_lengths, value=1)
             extra_indices = match_num_queries(extra_indices, value=-1)
             extra_topk_lengths = match_num_queries(extra_topk_lengths, value=1)
+
+            # Both short and long batches must read the same V4.1 pages.
+            # Dispatch before the legacy SM120 path reshapes Q or splits SWA.
+            if k_cache_total_dim == 528 and get_platform().is_sm120:
+                from sglang.kernels.ops.attention.dsv4.mega_sm120 import mega_attention
+
+                if cos_sin_cache is None:
+                    raise ValueError(
+                        "SM120 V4.1 pages require an unrotated MegaAttention query"
+                    )
+                result = mega_attention(
+                    q,
+                    core_attn_metadata.positions[: q.shape[0]],
+                    cos_sin_cache,
+                    attn_sink,
+                    self.softmax_scale,
+                    swa_k_cache,
+                    swa_page_indices,
+                    swa_topk_lengths,
+                    extra_k_cache,
+                    extra_indices,
+                    extra_topk_lengths,
+                    interleaved=self._swa_interleaved,
+                )
+                if (
+                    not getattr(self, "_sm120_mega_logged", False)
+                    and forward_batch.forward_mode.is_extend_without_speculative()
+                ):
+                    logger.info(
+                        "DSV41_SM120_MEGA_PREFILL_HIT layer=%s q_shape=%s output=MXFP8",
+                        layer_id,
+                        tuple(q.shape),
+                    )
+                    self._sm120_mega_logged = True
+                return result
 
             if self.trtllm_attn:
                 # The uniform-FP8 pool is readable only by trtllm-gen.

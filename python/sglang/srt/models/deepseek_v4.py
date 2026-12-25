@@ -315,6 +315,14 @@ def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
     dequantizes wo_a to bf16 at load."""
     if not (_FP8_WO_A_GEMM and isinstance(quant_config, Fp8Config)):
         return False
+    # Load through the BF16 path before preparing CUTLASS 32-wide MXFP8
+    # scales. DeepGEMM's packed block-128 weight scales cannot be reused.
+    if (
+        _is_cuda
+        and get_platform().is_sm120
+        and get_exec().kernel.dsv4_attn_backend == "flashmla_mega"
+    ):
+        return False
     block = quant_config.weight_block_size
     return block == [128, 128] or (
         block == [32, 32] and _is_hip and _hip.wo_a_fp8_block32_enabled()
@@ -1015,6 +1023,7 @@ class MqaAttentionBase(nn.Module):
     wo_a_fp8: bool = False
     wo_a_fp8_block128: bool = False
     use_mega_attention: bool = False
+    sm120_mega: bool = False
     # ROCm q_norm state, read by _normalize_q_lora through _hip.q_norm_for_wq_b.
     # __init__ resolves it from the quant config on HIP.
     fused_rmsnorm_fake_quant: bool = False
@@ -1607,6 +1616,7 @@ class MQALayer(MqaAttentionBase):
             and _is_cuda
             and get_exec().kernel.dsv4_attn_backend == "flashmla_mega"
         )
+        self.sm120_mega = self.use_mega_attention and get_platform().is_sm120
         self.mega_cos_sin_cache = None
         if self.use_mega_attention:
             from sglang.kernels.ops.attention.dsv4.rope import (
@@ -1616,7 +1626,7 @@ class MQALayer(MqaAttentionBase):
             self.mega_cos_sin_cache = precompute_cos_sin_table(**self.rope_kwargs)
         self.mega_wo_a = None
         self.mega_wq_b_permuted = False
-        if self.use_mega_attention:
+        if self.use_mega_attention and not self.sm120_mega:
             self.wo_b.deepgemm_mxfp8_input = (
                 self.n_local_groups * self.o_lora_rank == self.wo_b.weight.shape[-1]
             )
@@ -1665,6 +1675,18 @@ class MQALayer(MqaAttentionBase):
             interleave_query_rows,
             quantize_wo_a,
         )
+
+        if self.sm120_mega:
+            from sglang.kernels.ops.attention.dsv4.mega_sm120 import prepare_wo_a
+
+            if self.q_head_norm or self.n_local_heads != self.n_local_groups * 8:
+                raise ValueError(
+                    "SM120 MegaAttention requires V4.1 with 8 heads per group"
+                )
+            self.mega_wo_a = prepare_wo_a(
+                self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+            )
+            return
 
         self.mega_wq_b_permuted = (
             self.n_local_heads in (64, 128) and self._wq_b_uses_flashinfer_mxfp8()
@@ -1722,7 +1744,7 @@ class MQALayer(MqaAttentionBase):
 
         if forward_batch.forward_mode.is_idle():
             return q.new_zeros(q.shape[0], self.n_local_groups, self.o_lora_rank)
-        if not self.mega_wq_b_permuted:
+        if not self.sm120_mega and not self.mega_wq_b_permuted:
             out = attn_backend.packed_query_buffer(
                 rows=q.shape[0], padded_heads=kernel_num_heads, dtype=q.dtype
             )
@@ -1748,7 +1770,11 @@ class MQALayer(MqaAttentionBase):
         )
 
     def _mega_mxfp8_output(self, rows: int) -> bool:
-        return self.wo_b.deepgemm_mxfp8_input and mhc.fused_mxfp8_rows(rows)
+        return (
+            not self.sm120_mega
+            and self.wo_b.deepgemm_mxfp8_input
+            and mhc.fused_mxfp8_rows(rows)
+        )
 
     def _mega_core(
         self,
@@ -1772,6 +1798,11 @@ class MQALayer(MqaAttentionBase):
             save_kv_cache=False,
             cos_sin_cache=self.mega_cos_sin_cache,
         )
+        if self.sm120_mega:
+            from sglang.kernels.ops.attention.dsv4.mega_sm120 import project_wo_a
+
+            return project_wo_a(data, scale, self.mega_wo_a, out)
+
         groups = self.n_local_groups
         rows = data.shape[0]
         o_fp8, o_s = data[:, :groups], scale[:, :groups]
@@ -2874,7 +2905,11 @@ class MQALayer(MqaAttentionBase):
         tp_slice, q_padded, q_out, q_rope = slice(None), None, None, None
         k_nope, k_rope = None, None
         if self.use_mega_attention:
-            kernel_num_heads = 64 if self.n_local_heads <= 64 else 128
+            kernel_num_heads = (
+                self.n_local_heads
+                if self.sm120_mega
+                else (64 if self.n_local_heads <= 64 else 128)
+            )
         elif (
             self.is_dsv41
             and not self.q_head_norm

@@ -160,13 +160,25 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
         )
 
     if cfg.dsv4_attn_backend == "flashmla_mega":
-        from sglang.srt.utils.device import is_sm100_supported
+        from sglang.srt.utils.device import is_sm100_supported, is_sm120
 
         assert (
             model_config_of(server_args).hf_config.model_type == "deepseek_v41"
             and cfg.device == "cuda"
-            and is_sm100_supported()
-        ), "--dsv4-attn-backend flashmla_mega requires DeepSeek-V4.1 on SM100/SM103."
+            and (is_sm100_supported() or is_sm120())
+        ), "flashmla_mega requires DeepSeek-V4.1 on SM100/SM103 or SM120."
+        if is_sm120():
+            if cfg.kv_cache_dtype != "fp8_e4m3" or cfg.dtype not in (
+                "auto",
+                "bfloat16",
+                "bf16",
+            ):
+                raise ValueError(
+                    "SM120 MegaAttention requires BF16 queries and FP8 SWA."
+                )
+            logger.info(
+                "SM120 CUDA MegaAttention enabled with V4.1 KV and MXFP8 output."
+            )
 
     if cfg.dsv4_attn_backend == "trtllm":
         from sglang.srt.utils.device import is_sm100_supported

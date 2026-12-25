@@ -265,6 +265,7 @@ def pack_query_reference(q, padded_heads):
 
 
 class _MegaQueryLayer:
+    sm120_mega = False
     head_dim = 512
     mega_wq_b_permuted = False
     _forward_mega = MQALayer._forward_mega
@@ -313,6 +314,13 @@ def padding_nonzero(backend, heads, padded_heads):
 
 
 class TestMegaPackedQueryBuffer(CustomTestCase):
+    def test_sm120_keeps_native_query(self):
+        layer = _MegaQueryLayer()
+        layer.sm120_mega = True
+        q = torch.randn(67, 16, 512, dtype=torch.bfloat16)
+        for mode in (ForwardMode.EXTEND, ForwardMode.DECODE):
+            self.assertIs(forward(layer, None, q, 16, mode), q)
+
     def test_packs_match_fresh_zeros(self):
         torch.manual_seed(0)
         decode_tokens = (8, 48, 3, 64, 1)

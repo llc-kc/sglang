@@ -25,6 +25,7 @@ from sglang.srt.runtime_context import (
     get_buffer,
     get_exec,
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
     max_prefill_buffer_tokens,
@@ -554,7 +555,7 @@ def create_deepseek_v4_attn_backend(
     """Construct the DSV4 backend matching --dsv4-attn-backend."""
     if is_dsv4_trtllm_attn_enabled():
         cls = DeepseekV4TrtllmAttnBackend
-    elif is_dsv4_mega_attn_enabled():
+    elif is_dsv4_mega_attn_enabled() and not get_platform().is_sm120:
         cls = DeepseekV4MegaAttnBackend
     else:
         cls = DeepseekV4AttnBackend

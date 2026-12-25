@@ -450,7 +450,9 @@ class ExecKernel(msgspec.Struct):
             "through the flashinfer trtllm-gen sparse MLA kernel. "
             "'flashmla_mega' (DeepSeek-V4.1 on SM100/SM103) runs the fused "
             "Q-RoPE + sparse attention + inverse-RoPE + MXFP8 FlashMLA kernel. "
-            "The backend choice is shared by prefill and decode.",
+            "On SM120, explicit 'flashmla_mega' selects native CUDA paged "
+            "attention with V4.1 FP8 SWA, optional FP4 compressed KV, and "
+            "fused inverse RoPE + MXFP8 output for prefill and decode.",
             choices=["auto", "flashmla", "flashmla_mega", "trtllm"],
             resolvable=True,
         ),
