@@ -20,7 +20,7 @@ For all methods and hardware platforms, see the [official SGLang installation gu
 
 <Tab title="Python (pip / uv)">
 
-DeepSeek-V4.1 Flash support has **not shipped in an SGLang release yet**, so a stock `pip install sglang` cannot serve it. Use the preview Docker image below.
+For the RTX PRO 6000 NVFP4 recipe, install SGLang from this source tree and run the generated Python command. For the preview Docker recipes, use the images listed below.
 
 </Tab>
 
@@ -28,7 +28,7 @@ DeepSeek-V4.1 Flash support has **not shipped in an SGLang release yet**, so a s
 
 For how to launch the image, see [Install → Method 3: Using Docker](../../../docs/get-started/install#method-3-using-docker).
 
-**NVIDIA GPUs** — the H200 / B200 / B300 / GB300 cells use `lmsysorg/sglang:latest`. The RTX PRO 6000 cell uses `lmsysorg/sglang:nightly-dev-20261119-6b374a55`, the first nightly that includes [#45261](https://github.com/sgl-project/sglang/pull/45261), which SM120 needs to start this model. The command panel picks the image automatically.
+**NVIDIA GPUs** — the H200 / B200 / B300 / GB300 cells use `lmsysorg/sglang:latest`. The RTX PRO 6000 FP4 cell uses `lmsysorg/sglang:nightly-dev-20261119-6b374a55`, the first nightly that includes [#45261](https://github.com/sgl-project/sglang/pull/45261), which SM120 needs to start this model. The command panel picks the image automatically.
 
 ```bash Command
 docker pull lmsysorg/sglang:latest
@@ -208,6 +208,16 @@ The RTX PRO 6000 cell serves the 1017 checkpoint on eight 96 GB cards with TP8 a
 - **Measured** on 8x RTX PRO 6000 Blackwell Server Edition with this cell: sgl-eval GSM8K 96.59% (1,319 questions, thinking off, temperature 0); needle retrieval 9/9 at 20K, 60K and 120K prompt tokens; 2,592 and 4,271 output tokens/s at 32 and 128 concurrent requests (random 1K in / 1K out); single-request decode of 512 tokens at 160 to 303 tokens/s for 20K to 120K prompt tokens.
 
 `--tp 8 --ep-size 8` with no other flags also starts on this image, at the default 1M context, but it decodes a single request at about 34 tokens/s, against 160 to 303 with this cell. `--tp 8` alone does not load: the MXFP4 MoE runner needs the per-partition intermediate size to be a multiple of 128, and at TP8 without EP it is 288.
+
+#### NVIDIA NVFP4 checkpoint, single-request latency
+
+Select **Flash-1017**, **NVFP4**, and **Low-Latency** to serve `nvidia/DeepSeek-V4.1-Flash-1017-NVFP4` with TP8 and EP8. The checkpoint has NVFP4 routed experts and MXFP4 DSpark draft experts.
+
+- Use `--moe-runner-backend flashinfer_cutlass` to run the routed NVFP4 experts on SM120.
+- Set `SGLANG_DSV4_KV_LAYOUT=v41` for native V4.1 records with FP4 ratio-1 and ratio-2 compressed caches. This layout requires FlashInfer with DSV4.1 sparse MLA support.
+- Set `SGLANG_DSPARK_OPT_MARKOV_W2_BF16=0` to keep the DSpark Markov head in FP32 and preserve near-tie draft token decisions.
+
+The generated command uses the communication and FP8 GEMM implementations available in this tree. The upstream benchmark also enabled the PCIe custom all-reduce and small-batch FP8 GEMV patches. On eight RTX PRO 6000 Blackwell Server Edition GPUs at concurrency 1, that full stack reached 348 output tokens/s on ShareGPT, 360 at 8K input / 1K output, and 241 at 120K input / 2K output. It scored 96.74% on GSM8K with 1,319 questions, thinking off, and temperature 0. [Benchmark results](https://github.com/sgl-project/sglang/pull/55716) · [PCIe all-reduce](https://github.com/sgl-project/sglang/pull/55713) · [FP8 GEMV](https://github.com/sgl-project/sglang/pull/55714)
 
 ## 3. Advanced Usage
 

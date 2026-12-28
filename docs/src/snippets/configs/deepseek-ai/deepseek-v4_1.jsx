@@ -29,6 +29,7 @@ export const config = {
   ],
   quantizations: [
     { id: "fp4", label: "FP4" },
+    { id: "nvfp4", label: "NVFP4" },
     { id: "w8a8", label: "W8A8" },
     { id: "w4a8", label: "W4A8" },
   ],
@@ -44,6 +45,7 @@ export const config = {
   modelNames: {
     "flash|fp4": "deepseek-ai/DeepSeek-V4.1-Flash",
     "flash-1017|fp4": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "flash-1017|nvfp4": "nvidia/DeepSeek-V4.1-Flash-1017-NVFP4",
     "flash-1214|fp4": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     "flash-1214|w4a8": "Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8",
     "flash-1017|w8a8": "Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8",
@@ -99,7 +101,10 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         href: "/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash",
       }
     : null,
-  runModes: (sel) => sel.hw === "a3" || sel.hw === "a5" ? ["python"] : ["python", "docker"],
+  // The SM120 NVFP4 cell uses a source installation.
+  runModes: (sel) => sel.hw === "a3" || sel.hw === "a5" || (sel.hw === "rtxpro6000" && sel.quant === "nvfp4")
+    ? ["python"]
+    : ["python", "docker"],
 
   github: {
     cookbookModel: "deepseek-ai/deepseek-v4.1",
@@ -948,6 +953,38 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         "--mem-fraction-static 0.70",
         // Faster here than the automatic choice: 21-22% more output tokens/s at
         // 32 and 128 concurrent requests, 1K in / 1K out.
+        "--fp8-gemm-backend flashinfer_cutlass",
+        "--speculative-algorithm DSPARK",
+        "--speculative-dspark-block-size 5",
+        "--cuda-graph-max-bs-decode 128",
+        "--max-running-requests 128",
+        "--chunked-prefill-size 8192",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "rtxpro6000", variant: "flash-1017", quant: "nvfp4", strategy: "low-latency", nodes: "single" },
+      nnodes: 1,
+      env: [
+        "NCCL_P2P_LEVEL=SYS",
+        "NCCL_MIN_NCHANNELS=16",
+        "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
+        "SGLANG_DSV4_KV_LAYOUT=v41",
+        "SGLANG_DSPARK_OPT_MARKOV_W2_BF16=0",
+      ],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tp 8",
+        "--ep-size 8",
+        "--moe-runner-backend flashinfer_cutlass",
+        "--engram-config '{\"placement\": \"cpu\", \"replication\": \"per_node\"}'",
+        "--enable-deepseek-v4-fp4-indexer",
+        "--context-length 262144",
+        "--mem-fraction-static 0.70",
         "--fp8-gemm-backend flashinfer_cutlass",
         "--speculative-algorithm DSPARK",
         "--speculative-dspark-block-size 5",
