@@ -219,10 +219,23 @@ def resolve_compressed_kv_layout(
     return encoding.with_interleaved(kv_layout.is_interleaved)
 
 
+def _check_sm120_dsv41_kv_support() -> None:
+    from sglang.kernels.ops.attention.flash_mla_sm120 import (
+        flashinfer_supports_dsv41_kv,
+    )
+
+    assert envs.SGLANG_SM120_FLASHMLA_BACKEND.get() == "flashinfer", (
+        "the V4.1 KV cache layouts on SM120 need SGLANG_SM120_FLASHMLA_BACKEND="
+        "flashinfer; the Triton and Torch fallbacks read only the V4 layout"
+    )
+    assert flashinfer_supports_dsv41_kv(), (
+        "the V4.1 KV cache layouts on SM120 need FlashInfer's DSV4_1 sparse MLA "
+        "(kv_scale_format='ue8m0_g32')"
+    )
+
+
 def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
-    """The (main-cache layout, compressed-cache option) for a new DeepSeek-V4
-    family pool; the V4.1 layouts exist only in SM100 / SM103 FlashMLA or gfx950
-    AITER attention."""
+    """Resolve the main and compressed cache layouts for a DeepSeek-V4 pool."""
     mode = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
     option = envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
     if get_exec().kernel.dsv4_attn_backend == "flashmla_mega" and mode != "v41_new":
@@ -256,9 +269,18 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
 
             return KVLayout.V41_NEW, option
         return KVLayout.V41, option
-    if mode == "auto" and not is_sm100:
+    is_sm120 = get_platform().is_sm120
+    if is_sm120:
+        # Opt-in on SM120: the Triton / Torch fallbacks, HiSparse and the direct
+        # SWA writer read only the V4 record.
+        if mode == "auto":
+            return KVLayout.V4, None
+        _check_sm120_dsv41_kv_support()
+    elif mode == "auto" and not is_sm100:
         return KVLayout.V4, None
-    assert is_sm100, "the V4.1 KV cache layouts need an SM100 / SM103 GPU"
+    assert is_sm100 or is_sm120, (
+        "the V4.1 KV cache layouts need an SM100 / SM103 or SM120 GPU"
+    )
     return (KVLayout.V41_NEW if mode == "v41_new" else KVLayout.V41), option
 
 
@@ -1092,6 +1114,12 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             KVLayout.V41,
             KVLayout.V41_NEW,
         ), f"{self.kv_layout} is only valid for a compressed (extra) cache"
+        if (
+            enable_hisparse
+            and get_platform().is_sm120
+            and self.kv_layout is not KVLayout.V4
+        ):
+            raise ValueError("HiSparse on SM120 requires SGLANG_DSV4_KV_LAYOUT=v4.")
         self.compressed_kv_layout_option = compressed_kv_layout
         c4_logical_size = c128_size * 32
 
@@ -1199,7 +1227,9 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         # reads 64-token physical pages, and flat token indices are valid in both.
         swa_kv_page_size = (
             64
-            if get_platform().is_sm120 and envs.SGLANG_OPT_SM120_DIRECT_SWA_KV.get()
+            if get_platform().is_sm120
+            and envs.SGLANG_OPT_SM120_DIRECT_SWA_KV.get()
+            and self.kv_layout is KVLayout.V4
             else swa_page_size
         )
         assert swa_page_size % swa_kv_page_size == 0
