@@ -535,6 +535,22 @@ def combine(
 ) -> torch.Tensor:
     """The sublayer's input: ``norm(sum_k pre[k] * R[k])``, short-circuited by
     whatever the previous post left in ``state.input``."""
+    if _is_npu and hc.cfg.pre_from_prev and state.input is None:
+        return _npu_combine_premix(hc, state, state.residual, state.pre)
+    return combine_input(hc.cfg, hc.norm, state, quantized)
+
+
+def combine_input(
+    cfg: HcConfig,
+    norm: RMSNorm,
+    state: HcState,
+    quantized: Optional[list] = None,
+) -> torch.Tensor:
+    """Collapse and normalize the previous state without predicting a new triplet.
+
+    Cache-only producer boundaries need this input but have no attention or
+    following sublayer, so they do not materialize mixing predictor weights.
+    """
     shortcut = state.input
     if isinstance(shortcut, HcQuantized):
         if quantized is not None:
@@ -542,7 +558,7 @@ def combine(
         return shortcut.rows
     if isinstance(shortcut, HcNormed):
         return shortcut.rows
-    return _combine(hc, state, quantized)
+    return _combine(cfg, norm, state, quantized)
 
 
 def _npu_combine_premix(
@@ -586,15 +602,13 @@ def _npu_combine_premix(
 
 
 def _combine(
-    hc: HcSubLayer,
+    cfg: HcConfig,
+    norm: RMSNorm,
     state: HcState,
     quantized: Optional[list],
 ) -> torch.Tensor:
     """The combine computed from the residual's rows."""
-    cfg, norm = hc.cfg, hc.norm
     x, apply_pre = state.residual, state.pre
-    if _is_npu and cfg.pre_from_prev:
-        return _npu_combine_premix(hc, state, x, apply_pre)
     from sglang.kernels.ops.layernorm.mhc import mhc_combine
 
     quantize = quantized is not None
