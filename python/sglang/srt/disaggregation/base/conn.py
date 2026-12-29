@@ -72,6 +72,8 @@ class KVArgs:
     kv_cache_dtype_str: str
     # KV byte layout both PD roles must share; None for pools with only one.
     kv_layout: Optional[str] = None
+    # CUDA C1/C2 FP4 Index-K slots per physical page, zero for other KV entries.
+    index_k_page_sizes: Optional[List[int]] = None
     host_kv_data_ptrs: Optional[List[int]] = None
     host_kv_data_lens: Optional[List[int]] = None
     host_kv_item_lens: Optional[List[int]] = None

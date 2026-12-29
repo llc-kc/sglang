@@ -102,5 +102,33 @@ def group_units(src_groups, dst_groups) -> npt.NDArray[np.uint64]:
     ).reshape(-1, 3)
 
 
+def index_k_copy_ranges(
+    src_pages: np.ndarray, dst_pages: np.ndarray, item_len: int, src_slots: int
+) -> npt.NDArray[np.uint64]:
+    """Repage FP4 Index-K without requantizing. A 128-slot group contains
+    two 4096-byte payloads and two 256-byte scale blocks. Only the two
+    middle blocks move: K0 S0 K1 S1 <-> K0 K1 S0 S1.
+    """
+    group_bytes = 128 * 68
+    segments = np.array(
+        [
+            (0, 0, 4096),
+            (4096, 8192, 256),
+            (4352, 4096, 4096),
+            (8448, 8448, 256),
+        ],
+        dtype=np.uint64,
+    )
+    if src_slots == 128:
+        segments = segments[:, [1, 0, 2]]
+    offsets = np.arange(0, item_len, group_bytes, dtype=np.uint64)
+    ranges = np.empty((len(src_pages), len(offsets), 4, 3), dtype=np.uint64)
+    ranges[:] = segments
+    ranges[..., :2] += offsets[None, :, None, None]
+    ranges[..., 0] += src_pages.astype(np.uint64)[:, None, None] * item_len
+    ranges[..., 1] += dst_pages.astype(np.uint64)[:, None, None] * item_len
+    return ranges.reshape(-1, 3)
+
+
 # A decode registers a single staging ring.
 PEER_STAGING_KEY = MooncakeBufferKey(BufferKind.STAGING, 0)

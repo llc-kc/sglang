@@ -2329,6 +2329,18 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             compress_layer_id, slots
         )
 
+    def pd_index_k_page_sizes(self, kv_data_ptrs: List[int]) -> List[int]:
+        """Match the actual registered order, including any appended draft buffers."""
+        pages = {
+            buf.data_ptr(): pool.page_size
+            for ratio, pool in self.index_pools.items()
+            if ratio in (1, 2)
+            for buf in pool.contiguous_page_row_buffers()
+        }
+        if not pages.keys() <= set(kv_data_ptrs):
+            raise ValueError("Missing DeepSeek-V4.1 Index-K buffer in PD registration")
+        return [pages.get(ptr, 0) for ptr in kv_data_ptrs]
+
     def get_index_k_page_size(self, compress_ratio: int = 4) -> int:
         return self._indexer_pool(compress_ratio).page_size
 

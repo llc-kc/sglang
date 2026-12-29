@@ -2170,8 +2170,23 @@ def setup_page_row_kv_args(
     only the Mooncake sender slices NVFP4 page rows by head, so the other
     backends keep sending whole rows. ``draft_window_pages`` bounds the draft
     KV tail a sliding-window-only draft reads (0 sends every draft page)."""
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
     from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
+    from sglang.srt.runtime_context import get_platform
+
+    if (
+        transfer_backend == TransferBackend.MOONCAKE
+        and isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
+        and get_platform().is_cuda
+        and set(token_to_kv_pool.compression_ratios).intersection((1, 2))
+    ):
+        kv_args.index_k_page_sizes = token_to_kv_pool.pd_index_k_page_sizes(
+            kv_args.kv_data_ptrs
+        )
+        # Both roles must understand the per-buffer REGISTER extension, even
+        # when the headerless transport is forced. Old peers compare this tag.
+        kv_args.kv_layout += ",index_k:fp4_paged_v1"
 
     kv_args.main_kv_page_row = (
         isinstance(token_to_kv_pool, MiniMaxM3Nvfp4KVPool)

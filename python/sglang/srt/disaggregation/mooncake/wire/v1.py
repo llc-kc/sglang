@@ -104,7 +104,12 @@ def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]
             list(info.staging.slot_layer_ids) if info.staging is not None else []
         ),
     )
-    return register, [encode_export(export)]
+    # The negotiated index_k:fp4_paged_v1 layout adds a sidecar after
+    # the export, keeping the tv1 REGISTER body and export schema stable.
+    blobs = [encode_export(export)]
+    if info.dst_index_k_page_sizes is not None:
+        blobs.append(bytes(info.dst_index_k_page_sizes))
+    return register, blobs
 
 
 def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
@@ -142,6 +147,9 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         dst_dcp_size=register.dcp_size,
         dst_dcp_rank=register.dcp_rank,
         dst_kv_item_lens=list(register.kv_item_lens),
+        dst_index_k_page_sizes=(
+            list(inbound.blob(1)) if len(inbound.blobs) == 2 else None
+        ),
         dst_draft_rows_dcp_collapsed=register.draft_rows_dcp_collapsed,
         num_draft_entries=register.num_draft_entries,
         dst_needs_full_draft_kv=register.needs_full_draft_kv,

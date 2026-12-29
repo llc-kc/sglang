@@ -83,10 +83,12 @@ from sglang.srt.disaggregation.nixl.wire.v1 import (
 )
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
+    TransferBackend,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     get_qsa_pending_state_indices,
     pp_sync_polls,
+    setup_page_row_kv_args,
     should_send_replicated_state,
 )
 from sglang.srt.distributed.communication_tags import P2PTag
@@ -101,13 +103,16 @@ from sglang.srt.mem_cache.deepseek_v4_compress_state import (
     CompressStatePool,
     request_scoped_state_transfer_indices,
 )
-from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+    DeepSeekV4IndexerPool,
+    DeepSeekV4TokenToKVPool,
+)
 from sglang.srt.mem_cache.qsa_kv_pool import (
     QSA_ROPE_STATE_LAYER_ID,
     QSATokenToKVPool,
 )
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel, override_platform
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.speculative.eagle_disaggregation import (
     build_eagle_disagg_draft_input,
@@ -3033,6 +3038,116 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
                 self.assertEqual(info.dst_state_data_ptrs, [[0x4000, 0x5000]])
                 self.assertEqual(info.staging_base_ptr, 0x9000 if staging else 0)
                 self.assertEqual(info.staging is not None, staging)
+
+    def test_index_k_registration_follows_buffer_order(self):
+        pool = object.__new__(DeepSeekV4TokenToKVPool)
+        pool.compression_ratios = [2, 1]
+        pool._stage_start, pool._stage_end = 0, 2
+        pool.page_size = 256
+        pool._unified_kv = pool._unified_kv_fp8 = False
+        pool.kv_pools = {}
+        pool.index_pools = {}
+        for ratio in (2, 1):
+            pool.kv_pools[ratio] = SimpleNamespace(
+                kv_buffer=[torch.empty(4, 256 // ratio * 288, dtype=torch.uint8)]
+            )
+            index = object.__new__(DeepSeekV4IndexerPool)
+            index.page_size = 64
+            index.index_k_with_scale_buffer = [
+                torch.empty(16 // ratio, 64 * 68, dtype=torch.uint8)
+            ]
+            pool.index_pools[ratio] = index
+        ptrs, _, sizes = pool.get_contiguous_buf_infos()
+        self.assertEqual(sizes, [128 * 288, 128 * 68, 256 * 288, 256 * 68])
+        args = SimpleNamespace(kv_layout="v41", kv_data_ptrs=ptrs + [1234])
+        with override_platform(is_cuda=True):
+            setup_page_row_kv_args(
+                args, token_to_kv_pool=pool, transfer_backend=TransferBackend.MOONCAKE
+            )
+        self.assertEqual(args.index_k_page_sizes, [0, 64, 0, 64, 0])
+        self.assertIn("index_k:fp4_paged_v1", args.kv_layout)
+
+    def test_index_k_repage(self):
+        """Equal FULL-page strides can hide different FP4 scale offsets."""
+        for version, src_slots, dst_slots in product(
+            (LEGACY_WIRE, self.HV1_TV1), (64, 128), (64, 128)
+        ):
+            with self.subTest(version=version, src=src_slots, dst=dst_slots):
+                self._transfer_index_k(version, src_slots, dst_slots)
+
+    def _transfer_index_k(self, version, src_slots, dst_slots):
+        rng = np.random.default_rng(41)
+        keys = rng.bytes(4 * 256 * 64)
+        scales = rng.bytes(4 * 256 * 4)
+
+        def encode(slots):
+            return b"".join(
+                keys[i * 64 : (i + slots) * 64] + scales[i * 4 : (i + slots) * 4]
+                for i in range(0, 4 * 256, slots)
+            )
+
+        sizes = [256 * 68, 128 * 68, 256 * 68]
+        source = [encode(src_slots), encode(src_slots), keys]
+        expected = [encode(dst_slots), encode(dst_slots), keys]
+        target = [bytearray(4 * size) for size in sizes]
+        src_ptrs = [100000, 200000, 300000]
+        dst_ptrs = [400000, 500000, 600000]
+        writes = []
+
+        def copy(session, blocks):
+            for src, dst, length in blocks:
+                i, offset = divmod(src, 100000)
+                j, dest = divmod(dst, 100000)
+                self.assertEqual(i + 3, j)
+                target[j - 4][dest : dest + length] = source[i - 1][
+                    offset : offset + length
+                ]
+            writes.extend(blocks)
+            return 0
+
+        manager = self._manager()
+        manager.kv_args.kv_data_ptrs = dst_ptrs
+        manager.kv_args.kv_item_lens = sizes
+        manager.kv_args.kv_layer_ids = []
+        manager.kv_args.index_k_page_sizes = [dst_slots, dst_slots, 0]
+        frames = manager.build_registration_frames(version=version)
+        info = manager._parse_prefill_inbound(frames)
+        self.assertEqual(info.dst_index_k_page_sizes, [dst_slots, dst_slots, 0])
+        manager.kv_args.kv_data_ptrs = src_ptrs
+        manager.kv_args.index_k_page_sizes = [src_slots, src_slots, 0]
+        manager.is_mla_backend = True
+        manager.pp_size = 1
+        manager.enable_custom_mem_pool = False
+        manager.max_transfer_batch_indices = 2
+        attach_mooncake_transport(manager, engine_writes(copy), kv=src_ptrs)
+        manager.session_lock = threading.Lock()
+        manager.failed_sessions = set()
+        manager.session_failures = {}
+        manager.failed_session_probes = {}
+        manager.state_layout_rejections = {}
+        manager.state_strides_validated = set()
+        manager.decode_kv_args_table = {}
+        manager.kv_args.page_size = 256
+        with get_context().override_server_args(enable_unified_memory=False):
+            self.assertIsNone(manager._publish_peer_registration("session", info))
+            result = manager.send_kvcache(
+                "session",
+                np.array([1, 2, 0], dtype=np.int32),
+                dst_ptrs,
+                np.array([2, 3, 0], dtype=np.int32),
+                executor=None,
+            )
+        self.assertEqual(result, 0)
+        for buf, ref, size in zip(target, expected, sizes):
+            self.assertEqual(buf, ref[:size] + bytes(size) + ref[size : 3 * size])
+        if src_slots == dst_slots:
+            self.assertEqual(len(writes), 6)
+        with get_context().override_server_args(enable_unified_memory=False):
+            for invalid in (None, [dst_slots], [dst_slots, 0, 0], [32, dst_slots, 0]):
+                info.dst_index_k_page_sizes = invalid
+                reason = manager._publish_peer_registration("session", info)
+                self.assertIn("Index-K", reason)
+                self.assertIn("session", manager.state_layout_rejections)
 
     def test_transfer_is_the_same_in_both_versions(self):
         manager = self._manager()

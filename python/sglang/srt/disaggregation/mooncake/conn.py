@@ -76,6 +76,7 @@ from sglang.srt.disaggregation.mooncake.buffers import (
     BufferKind,
     MooncakeBufferKey,
     copy_ranges,
+    index_k_copy_ranges,
 )
 from sglang.srt.disaggregation.mooncake.peer_info import (
     KVArgsRegisterInfo,
@@ -177,6 +178,7 @@ class PeerBuffers(msgspec.Struct, frozen=True):
 
     remote: MooncakeRemoteBuffers
     keys: BufferKeys
+    index_k_repages: Optional[dict[int, int]] = None
 
 
 class _DcpEntryCopy(msgspec.Struct, frozen=True):
@@ -982,7 +984,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         previous registration's verdict still stands. Returns the rejection
         reason, if any.
         """
-        kv_layout_mismatch = self._kv_layout_mismatch(decode_kv_args)
+        index_k_repages = None
+        try:
+            index_k_repages = self._index_k_repages(decode_kv_args)
+        except (ValueError, IndexError, AssertionError) as exc:
+            kv_layout_mismatch = f"PD KV layout mismatch (Index-K): {exc}"
+        else:
+            kv_layout_mismatch = self._kv_layout_mismatch(decode_kv_args)
         fully_checked, state_mismatch = self._validate_peer_state_layout(decode_kv_args)
         mismatch = kv_layout_mismatch or state_mismatch
         self.check_peer_aux_buffer_count(
@@ -998,7 +1006,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 self.state_strides_validated.add(mooncake_session_id)
             self.decode_kv_args_table[mooncake_session_id] = decode_kv_args
             self._peers[mooncake_session_id] = self._import_peer(
-                mooncake_session_id, decode_kv_args
+                mooncake_session_id, decode_kv_args, index_k_repages
             )
         return mismatch
 
@@ -1022,7 +1030,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
 
     def _import_peer(
-        self, mooncake_session_id: str, decode_kv_args: KVArgsRegisterInfo
+        self,
+        mooncake_session_id: str,
+        decode_kv_args: KVArgsRegisterInfo,
+        index_k_repages: Optional[dict[int, int]],
     ) -> PeerBuffers:
         # Keys follow the registration message's field order, as on decode.
         ptrs = (
@@ -1037,7 +1048,54 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         remote = self.transport.import_registration(
             session_id=mooncake_session_id, bases=bases
         )
-        return PeerBuffers(remote=remote, keys=keys)
+        return PeerBuffers(
+            remote=remote, keys=keys, index_k_repages=index_k_repages
+        )
+
+    def _index_k_repages(self, info: KVArgsRegisterInfo) -> Optional[dict[int, int]]:
+        """Source entry -> source slots for the Index-K entries to repage."""
+        src = getattr(self.kv_args, "index_k_page_sizes", None)
+        dst = getattr(info, "dst_index_k_page_sizes", None)
+        if src is None and dst is None:
+            return None
+        if src is None or dst is None:
+            raise ValueError("missing Index-K page sizes")
+        if not (
+            len(src) == len(self.kv_args.kv_data_ptrs) == len(self.kv_args.kv_item_lens)
+            and len(dst) == len(info.dst_kv_ptrs) == len(info.dst_kv_item_lens)
+        ):
+            raise ValueError("Index-K page sizes do not match registered buffers")
+        pairs = self._generic_entry_pairs(
+            num_src_entries=len(src),
+            num_dst_entries=len(dst),
+            item_lens=self.kv_args.kv_item_lens,
+            dst_item_lens=info.dst_kv_item_lens,
+            state_type=None,
+            force_flat=False,
+            src_layer_ids=self.kv_args.kv_layer_ids,
+            dst_layer_ids=info.dst_kv_layer_ids,
+        )
+        if pairs is None:
+            raise ValueError("cannot pair Index-K buffers")
+        repages = {}
+        for i, j, size in pairs:
+            if src[i] == dst[j] == 0:
+                continue
+            if (
+                src[i] not in (64, 128)
+                or dst[j] not in (64, 128)
+                or size != info.dst_kv_item_lens[j]
+                or size not in (128 * 68, 256 * 68)
+            ):
+                raise ValueError(
+                    f"invalid Index-K entries {i}->{j}: slots={src[i]}->{dst[j]}, "
+                    f"bytes={size}->{info.dst_kv_item_lens[j]}"
+                )
+            if src[i] != dst[j]:
+                repages[i] = src[i]
+        if repages and info.requires_dcp_relayout:
+            raise ValueError("Index-K repaging with DCP relayout is unsupported")
+        return repages or None
 
     def _kv_layout_mismatch(self, info: KVArgsRegisterInfo) -> Optional[str]:
         """Reject a decode peer whose KV page stride differs from ours.
@@ -1279,6 +1337,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         *,
         src_keys: Sequence[MooncakeBufferKey],
         dst_keys: Sequence[MooncakeBufferKey],
+        index_k_repages: Optional[dict[int, int]] = None,
     ) -> int:
         """
         Generic KV cache transfer supporting both MHA and MLA architectures.
@@ -1308,10 +1367,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     prefill_data_indices[index_slice],
                     dst_device_data_indices[index_slice],
                 )
-            return kv_units, device_kv_units
-
-        # Build both transfer plans once, then select per destination buffer.
-        units = units_for(slice(None))
+            # Layers of the same ratio share the same range descriptors.
+            repaged = {}
+            if index_k_repages:
+                for entry, slots in index_k_repages.items():
+                    size = item_lens[entry]
+                    if (size, slots) not in repaged:
+                        repaged[size, slots] = index_k_copy_ranges(
+                            prefill_data_indices[index_slice],
+                            dst_data_indices[index_slice],
+                            size,
+                            slots,
+                        )
+            return kv_units, device_kv_units, repaged
 
         # Skipped once registration has cleared this peer's layout.
         if (
@@ -1362,14 +1430,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         def make_layer_copy(
             src_entry: int, dst_entry: int, item_len: int, units: tuple
         ) -> Copy:
-            kv_units, device_kv_units = units
+            kv_units, device_kv_units, repaged = units
             if dst_device_entries and dst_entry in dst_device_entries:
                 assert device_kv_units is not None
                 kv_units = device_kv_units
             return Copy(
                 src=src_keys[src_entry],
                 dst=dst_keys[dst_entry],
-                ranges=kv_units * item_len,
+                ranges=(
+                    repaged[item_len, index_k_repages[src_entry]]
+                    if index_k_repages and src_entry in index_k_repages
+                    else kv_units * item_len
+                ),
             )
 
         # Worker function for processing a single layer
@@ -1394,6 +1466,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self.enable_custom_mem_pool
             and self.custom_mem_pool_type != "INTRA_NODE_NVLINK"
         ):
+            units = units_for(slice(None))
             futures = [
                 executor.submit(process_layer, *params, units)
                 for params in layers_params
@@ -1405,7 +1478,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # users explicitly opt in to bounded index batches.
             max_batch_indices = self.max_transfer_batch_indices
             if max_batch_indices <= 0 or prefill_data_indices.size <= max_batch_indices:
-                return process_layers(layers_params, units)
+                return process_layers(layers_params, units_for(slice(None)))
 
             for start in range(
                 0,
@@ -1616,6 +1689,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
                 host_backed_kv_count = len(dst_kv_ptrs) - num_draft_entries
             dst_device_entries = set(range(host_backed_kv_count, len(dst_kv_ptrs)))
+        peer = self._peers[mooncake_session_id]
         return self._send_kvcache_generic(
             mooncake_session_id=mooncake_session_id,
             item_lens=self.kv_args.kv_item_lens,
@@ -1628,7 +1702,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_device_data_indices=dst_device_kv_indices,
             dst_device_entries=dst_device_entries,
             src_keys=self._local_keys.kv,
-            dst_keys=self._peers[mooncake_session_id].keys.kv,
+            dst_keys=peer.keys.kv,
+            index_k_repages=peer.index_k_repages,
         )
 
     def _dsa_index_k_dcp_copies(
@@ -4179,6 +4254,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 self.kv_args.kv_item_lens[0] if self.kv_args.kv_item_lens else 0
             ),
             dst_kv_item_lens=list(self.kv_args.kv_item_lens),
+            dst_index_k_page_sizes=getattr(self.kv_args, "index_k_page_sizes", None),
             dst_state_item_lens=[list(lens) for lens in self.kv_args.state_item_lens],
             dst_state_dim_per_tensor=[
                 list(dims)
