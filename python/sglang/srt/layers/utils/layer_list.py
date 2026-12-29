@@ -40,6 +40,7 @@ def make_layers(
     final_read: Optional[Any] = None,
     stage_facts: Optional[Callable[[int], Sequence[Any]]] = None,
     kv_source_layers: Optional[Sequence[int]] = None,
+    layer_range: Optional[Tuple[int, int]] = None,
     loop: Optional[StackLoop] = None,
 ) -> Tuple[torch.nn.Module, int, int]:
     """Make a list of layers with the given layer function.
@@ -68,7 +69,7 @@ def make_layers(
     from sglang.srt.layers.utils import PPMissingLayer
 
     assert not pp_size or num_hidden_layers >= pp_size
-    start_layer, end_layer = (
+    start_layer, end_layer = layer_range or (
         get_pp_indices(
             num_hidden_layers,
             pp_rank,
@@ -130,6 +131,7 @@ def make_pp_layers(
     final_read: Optional[Any] = None,
     stage_facts: Optional[Callable[[int], Sequence[Any]]] = None,
     kv_source_layers: Optional[Sequence[int]] = None,
+    layer_range: Optional[Tuple[int, int]] = None,
 ) -> Tuple[torch.nn.Module, int, int]:
     """Make this pipeline stage's layers, and return them with the stage's range.
 
@@ -151,6 +153,7 @@ def make_pp_layers(
         final_read=final_read,
         stage_facts=stage_facts,
         kv_source_layers=kv_source_layers,
+        layer_range=layer_range,
         loop=configured_stack_loop(),
     )
 

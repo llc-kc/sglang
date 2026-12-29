@@ -127,6 +127,7 @@ from sglang.srt.disaggregation.utils import (
     ReqToMetadataIdxAllocator,
     TransferBackend,
     decode_offloads_kvcache,
+    dsv41_encoder_only_unsupported,
     get_dsa_seed_metadata_dim,
     lacks_decode_peer,
     prepare_abort,
@@ -4088,6 +4089,20 @@ class Scheduler(
             self.init_req_max_new_tokens(req)
             self._add_request_to_queue(req)
             return
+
+        if (
+            self.disaggregation_mode == DisaggregationMode.NULL
+            and get_disagg().dsv41_encoder_only_prefill
+        ):
+            # Standalone prefill has no LM head. Never schedule a decode step
+            # or report the worker's synchronization token as sampled output.
+            unsupported = dsv41_encoder_only_unsupported(req)
+            if req.return_logprob or unsupported:
+                self._reject_bad_request(
+                    req, f"Standalone encoder-only prefill cannot return {unsupported or 'logprobs'}."
+                )
+                return
+            req.sampling_params.max_new_tokens = 0
 
         if (self._lacks_decode_peer(req)):
             req.sampling_params.max_new_tokens=1

@@ -944,8 +944,30 @@ class _StaticStateEntries(msgspec.Struct, frozen=True, kw_only=True):
 
 def _static_owner_region(token_to_kv_pool) -> Region:
     """The KV entries a static pool registers."""
+    from sglang.srt.disaggregation.utils import dsv41_encoder_only_prefill_enabled
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
+
+    if (
+        isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
+        and dsv41_encoder_only_prefill_enabled()
+    ):
+        ptrs, lens, item_lens = token_to_kv_pool.get_contiguous_buf_infos()
+        # Only the producer sends Main-KV and Indexer-K. The mirrored C2
+        # store on a consumer has no indexer weights or valid Indexer-K.
+        ids = token_to_kv_pool.encoder_transfer_layer_ids()
+        if len(ids) != len(ptrs):
+            raise ValueError(
+                "V4.1 encoder KV layer ids do not match registered buffers"
+            )
+        keep = [i for i, lid in enumerate(ids) if lid >= token_to_kv_pool.start_layer]
+        return Region(
+            ptrs=tuple(ptrs[i] for i in keep),
+            lens=tuple(lens[i] for i in keep),
+            item_lens=tuple(item_lens[i] for i in keep),
+            layer_ids=tuple(ids[i] for i in keep),
+        )
 
     if isinstance(token_to_kv_pool, MiniMaxSparseKVPool):
         ptrs, lens, item_lens = token_to_kv_pool.get_sparse_kv_buf_infos()
@@ -1126,6 +1148,12 @@ def _static_state_entries(
             ):
                 swa_kv_layout = router.view(IdSpaceKind.SLIDING_WINDOW).kv_cache_layout
             swa_layer_ids = None
+            if encoder_only:
+                swa_layer_ids = [
+                    i
+                    for i in token_to_kv_pool.swa_layer_ids()
+                    if i < max(token_to_kv_pool.kv_source_layers)
+                ]
             if is_npu() and _is_dsv4_npu(token_to_kv_pool):
                 swa_layer_ids = token_to_kv_pool.get_swa_state_layer_ids()
             add(

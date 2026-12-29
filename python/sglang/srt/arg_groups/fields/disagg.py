@@ -158,7 +158,8 @@ class Disagg(msgspec.Struct):
         "Enable asymmetric DeepSeek-V4.1 PD on both Mooncake servers. Prefill "
         "loads the encoder and boundary KV projections. Decode receives prefix "
         "KV and encoder SWA, runs the final 128 or 129 tokens (or the entire "
-        "short prompt) through the full model and samples the first token.",
+        "short prompt) through the full model and samples the first token. "
+        "Standalone PP runs encoder prefill only and returns no generated tokens.",
     ] = False
 
     # -------------------------------------------------------------------------

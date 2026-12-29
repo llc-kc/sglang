@@ -123,6 +123,23 @@ class CudaRTLibrary:
             [ctypes.POINTER(ctypes.c_void_p), cudaIpcMemHandle_t, ctypes.c_uint],
         ),
     ]
+    if not _is_musa:
+        exported_functions.extend(
+            [
+                Function("cudaIpcCloseMemHandle", cudaError_t, [ctypes.c_void_p]),
+                Function(
+                    "cudaMemcpyAsync",
+                    cudaError_t,
+                    [
+                        ctypes.c_void_p,
+                        ctypes.c_void_p,
+                        ctypes.c_size_t,
+                        cudaMemcpyKind,
+                        ctypes.c_void_p,
+                    ],
+                ),
+            ]
+        )
 
     # class attribute to store the mapping from the path to the library
     # to avoid loading the same library multiple times
@@ -193,6 +210,16 @@ class CudaRTLibrary:
         cudaMemcpyDefault = 4
         kind = cudaMemcpyDefault
         self.CUDART_CHECK(self.funcs["cudaMemcpy"](dst, src, count, kind))
+
+    def cudaMemcpyAsync(self, dst, src, count: int, stream: int) -> None:
+        """Byte copy between UVA pointers, including an imported IPC mapping."""
+        cudaMemcpyDefault = 4
+        self.CUDART_CHECK(
+            self.funcs["cudaMemcpyAsync"](dst, src, count, cudaMemcpyDefault, stream)
+        )
+
+    def cudaIpcCloseMemHandle(self, devPtr: ctypes.c_void_p) -> None:
+        self.CUDART_CHECK(self.funcs["cudaIpcCloseMemHandle"](devPtr))
 
     def cudaIpcGetMemHandle(self, devPtr: ctypes.c_void_p) -> cudaIpcMemHandle_t:
         handle = cudaIpcMemHandle_t()

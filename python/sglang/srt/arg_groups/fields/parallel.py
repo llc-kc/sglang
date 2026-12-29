@@ -71,6 +71,13 @@ class Parallel(msgspec.Struct):
     pp_max_micro_batch_size: A[
         Optional[int], "The maximum micro batch size in pipeline parallelism."
     ] = None
+    pp_cuda_ipc_slot_mib: A[
+        int,
+        "Size per CUDA IPC activation slot in MiB (two slots per sending stage, 0 disables IPC).",
+    ] = 0
+    enable_dsv41_pp_front_replication: A[
+        bool, "Run each DeepSeek-V4.1 front stage with one complete TP1 lane."
+    ] = False
     pp_async_batch_depth: A[
         int,
         "The async batch depth of pipeline parallelism.",

@@ -2674,6 +2674,11 @@ def _execute_server_warmup(server_args: ServerArgs):
     is_vlm = _is_vlm_warmup_model(model_info)
     request_name = "/generate" if model_info["is_generation"] else "/encode"
     max_new_tokens = 8 if model_info["is_generation"] else 1
+    if (
+        get_disagg().dsv41_encoder_only_prefill
+        and get_disagg().disaggregation_mode == "null"
+    ):
+        max_new_tokens = 0
     if is_nemotron_decision(_global_state.tokenizer_manager.model_config.hf_config):
         max_new_tokens = 1
     # A P/D decode server never runs the vision encoder.

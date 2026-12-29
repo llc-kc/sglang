@@ -78,6 +78,8 @@ POSITIONAL_FIELD_ORDER = (
     "dcp_size",
     "pp_size",
     "pp_max_micro_batch_size",
+    "pp_cuda_ipc_slot_mib",
+    "enable_dsv41_pp_front_replication",
     "pp_async_batch_depth",
     "dp_size",
     "attn_dp_size",

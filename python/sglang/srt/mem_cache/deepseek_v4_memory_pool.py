@@ -124,6 +124,20 @@ def collect_sources_by_ratio(
                 for l in kv_source_layers
                 if l in stage and compression_ratios[l] == ratio
             ]
+            if (
+                ratio == 2
+                and stage
+                and compression_ratios[stage.start] == 2
+                and stage.start not in layers
+            ):
+                # A consumer at the PP edge mirrors its upstream producer.
+                prior = [
+                    i
+                    for i in kv_source_layers
+                    if i < stage.start and compression_ratios[i] == 2
+                ]
+                if prior:
+                    layers.insert(0, max(prior))
         else:
             layers = [l for l in stage if compression_ratios[l] == ratio]
         if layers:
@@ -1451,6 +1465,19 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         mark = self.swa_valid_from
         return [mark.data_ptr()], [mark.nbytes], [mark[0].nbytes]
 
+    def encoder_transfer_layer_ids(self) -> list[int]:
+        """Match the per-ratio main KV, then Indexer-K registration order."""
+        ids = []
+        for ratio in self.kv_pools:
+            if ratio in (1, 2):
+                sources = self.sources_by_ratio[ratio]
+                indexer = self.index_pools[ratio]
+                ids.extend(sources)
+                ids.extend(sources)
+                if indexer.index_k_with_scale_buffer is None:
+                    ids.extend(sources)
+        return ids
+
     def get_contiguous_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
         data_ptrs: List[int] = []
         data_lens: List[int] = []
@@ -2341,7 +2368,10 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             buf.data_ptr(): pool.page_size
             for ratio, pool in self.index_pools.items()
             if ratio in (1, 2)
-            for buf in pool.contiguous_page_row_buffers()
+            for i, buf in enumerate(pool.contiguous_page_row_buffers())
+            # A PP consumer's C2 mirror has no transferable Indexer-K.
+            if self.sources_by_ratio[ratio][i % len(self.sources_by_ratio[ratio])]
+            >= self._stage_start
         }
         if not pages.keys() <= set(kv_data_ptrs):
             raise ValueError("Missing DeepSeek-V4.1 Index-K buffer in PD registration")

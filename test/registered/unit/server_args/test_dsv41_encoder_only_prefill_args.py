@@ -88,6 +88,17 @@ class TestDsv41EncoderOnlyPrefillArgs(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "decoder SWA bounded replay"):
             validate_deepseek_v41_encoder_only_prefill(args)
 
+    def test_pipeline_encoder(self):
+        for width in (2, 4):
+            for role in ("null", "prefill"):
+                args = self.make_args(role, pp_size=width)
+                validate_deepseek_v41_encoder_only_prefill(args)
+                self.assertFalse(resolving_view(args).enable_decoder_swa_bounded_replay)
+        with self.assertRaisesRegex(ValueError, "pipeline parallelism on decode"):
+            validate_deepseek_v41_encoder_only_prefill(
+                self.make_args("decode", pp_size=2)
+            )
+
     def test_rejects_unsupported_features(self):
         for role, fields, message in (
             ("prefill", {"enable_pd_role_switch": True}, "role switching"),

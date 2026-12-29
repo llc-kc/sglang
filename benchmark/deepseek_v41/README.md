@@ -9,9 +9,63 @@ For N prompt tokens, prefill processes the largest even prefix no longer than
 `max(0, N - 128)`. It loads layers 0–19 and the layer 20 input norm, compressor
 and Indexer-K. Decode keeps the full model, extends the remaining prompt
 and samples the first token. Prompts of at most 129 tokens transfer metadata
-only. Use early decode allocation, GPU receive, fixed PD roles, PP=1 and CP=1.
+only. Use early decode allocation, GPU receive, fixed PD roles, PP=1 on decode and CP=1.
 Leave decoder SWA bounded replay enabled on decode. Disable speculative
 decoding on prefill. Decode radix cache and KV offload are unsupported.
+
+## Pipeline-parallel Flash encoder on RTX PRO 6000
+
+From the repository root, run one of the following commands. Use an unused
+port. Set `HOST` to the serving address for remote clients. The script defaults
+to loopback and the `DeepSeek-V4.1-Flash-1214` checkpoint under `/data0/models`.
+
+```bash
+CUDA_VISIBLE_DEVICES=4,5 PORT=55197 bash benchmark/deepseek_v41/serve_encoder_pp.sh 2
+CUDA_VISIBLE_DEVICES=4,5,6,7 PORT=55197 bash benchmark/deepseek_v41/serve_encoder_pp.sh 4
+```
+
+The standalone server processes the prompt through the encoder, including
+the boundary cache write. It returns zero completion tokens. Use it to measure
+prefill and cache reuse. It cannot generate text or return logprobs.
+
+```bash
+python benchmark/deepseek_v41/encoder_pp_smoke.py --url http://127.0.0.1:55197 --pp-size 4
+```
+
+For asymmetric PD, use the same checkout for both workers. Run the full PP1
+decode worker with the same encoder-only flag and unset
+`SGLANG_PP_LAYER_PARTITION` on decode. Below is a local prefill check. Use the
+appropriate serving address, bootstrap port and RDMA devices for deployment.
+
+```bash
+CUDA_VISIBLE_DEVICES=4,5,6,7 PORT=55198 bash benchmark/deepseek_v41/serve_encoder_pp.sh 4 \
+  --disaggregation-mode prefill --disaggregation-bootstrap-port 55199 \
+  --disaggregation-transfer-backend mooncake
+
+# In a separate shell, simulate a peer without transferring to a decode worker.
+python benchmark/deepseek_v41/encoder_pp_smoke.py --url http://127.0.0.1:55198 --pp-size 4 --pd-prefill
+```
+
+For PP2, pass `--pp-size 2` to the smoke test. The PD check covers an empty
+handoff and an even encoder prefix. It does not check the remote KV contents
+or generated text.
+
+| Encoder | Full blocks per stage | C2 sources relayed across edges |
+| --- | --- | --- |
+| PP2 | 10,10 | 8 |
+| PP4 | 5,5,5,5 | 2,8,14 |
+
+Partition counts exclude the partial layer 20, which always lives on the last
+rank. Each stage runs TP1 with eager CUDA. A consumer imports compressed rows
+and translates Top-K positions into local pages. Only the producer sends the
+corresponding Main-KV and Indexer-K buffers to decode. Use FlashMLA with
+`SGLANG_DSV4_KV_LAYOUT=v4` for these splits.
+
+The script uses CPU Engram tables and two 1280 MiB CUDA IPC slots per sending
+stage. IPC requires peer access on adjacent GPUs and
+`SGLANG_PP_COMM_OVERLAP=1`. Set `--pp-cuda-ipc-slot-mib 0` to use the default
+PP transport. The legacy `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1` is accepted
+with `--enable-dsv41-pp-front-replication` when no Engram config is supplied.
 
 ## Run from the checkout in Linux or WSL
 

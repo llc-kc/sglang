@@ -106,7 +106,11 @@ class TestPPCommOverlap(CustomTestCase):
         def to_host(tensor):
             return torch.arange(tensor.numel(), dtype=tensor.dtype)
 
-        with patch.object(managers_utils, "_async_d2h", side_effect=to_host):
+        # Meta tensors have no stream even when the test host has a CUDA GPU.
+        with (
+            patch.object(managers_utils, "is_pin_memory_available", return_value=False),
+            patch.object(managers_utils, "_async_d2h", side_effect=to_host),
+        ):
             self.assertTrue(pp_mod.pp_output_rows_to_host(message))
         sent, ops = self._send_last_stage_output(message)
 

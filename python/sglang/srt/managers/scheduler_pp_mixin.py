@@ -191,6 +191,7 @@ class PPBatchMetadata:
 
 
 class SchedulerPPMixin:
+    _pp_ipc = None
     _pp_flush_probe = False
     _pp_checkpoint_step: Optional[CheckpointReqType] = None
 
@@ -334,7 +335,19 @@ class SchedulerPPMixin:
             # When the server is idle, self-check and re-init some states
             if server_is_idle:
                 self._sched_idled = True
+                if self._pp_drain_ipc_on_shutdown():
+                    return
                 self.on_idle()
+
+    def _pp_drain_ipc_on_shutdown(self: Scheduler) -> bool:
+        if self._pp_ipc is None or not self.gracefully_exit:
+            return False
+        self._pp_commit_comm_work(self.send_req_work)
+        self._pp_commit_proxy_send_work()
+        self._pp_commit_comm_work(self.send_output_work)
+        self._pp_ipc.close()
+        self._pp_ipc = None
+        return True
 
     def _pp_pd_early_send_enabled(self: Scheduler) -> bool:
         """SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND, where the last chunk needs nothing
@@ -343,6 +356,7 @@ class SchedulerPPMixin:
         if not (
             envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.get()
             and get_parallel().pp_size > 1
+            and not get_disagg().dsv41_encoder_only_prefill
         ):
             return False
         kv_mgr = self.disagg_prefill_bootstrap_queue.kv_manager
@@ -636,6 +650,8 @@ class SchedulerPPMixin:
             if server_is_idle:
                 self._sched_idled = True
                 if len(self.disagg_prefill_transfer_queue) == 0:
+                    if self._pp_drain_ipc_on_shutdown():
+                        return
                     self.on_idle()
 
     @DynamicGradMode()
@@ -1001,6 +1017,17 @@ class SchedulerPPMixin:
                 "PP tensor communication overlap enabled on a dedicated CUDA stream"
             )
 
+        if get_parallel().pp_cuda_ipc_slot_mib:
+            from sglang.srt.distributed.device_communicators.pp_cuda_ipc import (
+                PPCudaIPC,
+            )
+
+            if self.pp_comm_stream is None or self.attn_tp_group.world_size != 1:
+                raise ValueError("PP CUDA IPC requires PP overlap and attention TP1")
+            self._pp_ipc = PPCudaIPC(
+                self.pp_group, get_parallel().pp_cuda_ipc_slot_mib << 20
+            )
+
         self._pp_tensor_dict_inbox: Dict[
             str, deque[Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]]
         ] = defaultdict(deque)
@@ -1360,6 +1387,8 @@ class SchedulerPPMixin:
         with self.pp_comm_stream_ctx:
             if ready_event is not None:
                 self.device_module.current_stream().wait_event(ready_event)
+            if self._pp_ipc is not None and msg_type == "proxy":
+                tensor_dict = self._pp_ipc.pack(tensor_dict)
             p2p_work.extend(
                 self.pp_group.send_tensor_dict(
                     tensor_dict=tensor_dict,
@@ -1412,6 +1441,8 @@ class SchedulerPPMixin:
                 tensor_dict = self.pp_group.recv_tensor_dict(
                     all_gather_group=all_gather_group
                 )
+                if self._pp_ipc is not None:
+                    tensor_dict = self._pp_ipc.unpack(tensor_dict)
                 recv_event = self._pp_record_comm_event()
             received_kind = tensor_dict.get("__msg_type__", "default")
             if received_kind == expected_kind:

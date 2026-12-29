@@ -189,6 +189,7 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models import deepseek_v4_mhc as mhc
+from sglang.srt.models.deepseek_common import v41_pipeline
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
     is_cross_layer_mhc_fusion_enabled,
 )
@@ -4168,6 +4169,7 @@ class DeepseekV4Model(nn.Module):
     # Class-level defaults for instances built without running __init__.
     decoder_replay_tail: Optional[DecoderReplayTail] = None
     engram_kv_stream = None
+    pp_c2_in = pp_c2_out = None
 
     def __init__(
         self,
@@ -4182,7 +4184,7 @@ class DeepseekV4Model(nn.Module):
         self.hidden_size = config.hidden_size
         self.encoder_only_prefill = (
             get_disagg().dsv41_encoder_only_prefill
-            and get_disagg().disaggregation_mode == "prefill"
+            and get_disagg().disaggregation_mode != "decode"
         )
         self.encoder_only_boundary_layer = (
             max(config.kv_source_layer_ids) if self.encoder_only_prefill else None
@@ -4243,17 +4245,6 @@ class DeepseekV4Model(nn.Module):
         self.engram_layout = EngramLayout.from_config(config)
 
         def make_layer(idx: int, prefix: str) -> nn.Module:
-            if self.encoder_only_boundary_layer is not None:
-                if idx > self.encoder_only_boundary_layer:
-                    return PPMissingLayer()
-                if idx == self.encoder_only_boundary_layer:
-                    return DeepseekV41EncoderBoundaryLayer(
-                        config=config,
-                        layer_id=idx,
-                        quant_config=quant_config,
-                        prefix=prefix,
-                        hc_stats_stream=self.hc_stats_stream,
-                    )
             return DeepseekV4DecoderLayer(
                 config=config,
                 layer_id=idx,
@@ -4265,17 +4256,40 @@ class DeepseekV4Model(nn.Module):
                 moe_routed_quant_stream=self.moe_routed_quant_stream,
             )
 
+        # Partition the full encoder blocks only. The final cache writer has
+        # no decoder stages to declare and belongs to the last rank.
+        span = v41_pipeline.stage_range(
+            config,
+            self.pp_group.rank_in_group,
+            self.pp_group.world_size,
+            front=self.encoder_only_prefill,
+        )
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
-            config.num_hidden_layers,
+            self.encoder_only_boundary_layer
+            if self.encoder_only_prefill
+            else config.num_hidden_layers,
             make_layer,
+            layer_range=span,
             prefix=add_prefix("layers", prefix),
             final_read=hc_boundary.FinalRead() if _is_cuda else None,
             stage_facts=functools.partial(hc_boundary.stages, config)
             if _is_cuda
             else None,
         )
-        if self.encoder_only_boundary_layer is not None:
-            self.end_layer = self.encoder_only_boundary_layer + 1
+        if span is not None:
+            self.pp_c2_in = v41_pipeline.c2_relay_source(config, self.start_layer)
+            self.pp_c2_out = v41_pipeline.c2_relay_source(config, self.end_layer)
+        if self.encoder_only_prefill and self.pp_group.is_last_rank:
+            self.layers.append(
+                DeepseekV41EncoderBoundaryLayer(
+                    config=config,
+                    layer_id=self.end_layer,
+                    quant_config=quant_config,
+                    prefix=add_prefix(f"layers.{self.end_layer}", prefix),
+                    hc_stats_stream=self.hc_stats_stream,
+                )
+            )
+            self.end_layer += 1
         if self.pp_group.is_last_rank and not self.encoder_only_prefill:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
@@ -4326,7 +4340,10 @@ class DeepseekV4Model(nn.Module):
         # The tail starts at the last kv_source layer, whose compressed KV is first
         # written for every row (DeepseekV4AttnBackend.write_tail_source_kv).
         self.tail_writes_source_kv = False
-        if get_exec().features.enable_decoder_swa_bounded_replay:
+        if (
+            self.pp_group.is_last_rank
+            and get_exec().features.enable_decoder_swa_bounded_replay
+        ):
             assert config.kv_source_layer_ids, (
                 "decoder SWA bounded replay needs kv_source_layer_ids"
             )
@@ -4487,8 +4504,8 @@ class DeepseekV4Model(nn.Module):
         input_ids_global: torch.Tensor,
         capture_dspark: bool,
         dspark_aux_hidden_states: Optional[AuxHiddenStatePacker],
+        incoming_pre: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
-        assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
         hash_ids = None
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
@@ -4566,7 +4583,7 @@ class DeepseekV4Model(nn.Module):
         # its producer update explicitly before these readers below.
         # mHC assumes full token rows per rank; LayerNorm SP needs its own path.
         assert not get_forward().sp_active
-        state = mhc.HcState(hidden_states)
+        state = mhc.HcState(hidden_states, pre=incoming_pre)
         fused_step = _is_hip and _hip.fused_boundary_this_step(forward_batch)
         if _is_cuda:
             residual_batch.start(forward_batch)
@@ -5010,6 +5027,14 @@ class DeepseekV4Model(nn.Module):
         )
 
         attn_backend = get_attn_backend()
+        if self.pp_c2_in is not None:
+            v41_pipeline.import_c2(
+                attn_backend,
+                self.start_layer,
+                len(input_ids),
+                self.pp_c2_in,
+                pp_proxy_tensors.tensors,
+            )
         if _is_npu and forward_batch.attn_cp_metadata is not None:
             attn_backend.prepare_dsv4_cp_metadata(forward_batch)
             local_positions = getattr(forward_batch, "dsv4_cp_local_positions", None)
@@ -5055,6 +5080,9 @@ class DeepseekV4Model(nn.Module):
                 input_ids_global,
                 capture_dspark,
                 dspark_aux_hidden_states,
+                incoming_pre=None
+                if self.pp_group.is_first_rank
+                else pp_proxy_tensors["hc_pre"],
             )
             if hidden_states is None:
                 return None
@@ -5132,7 +5160,18 @@ class DeepseekV4Model(nn.Module):
 
         if not self.pp_group.is_last_rank:
             # Flatten 3D mHC tensor for PP IPC.
-            return PPProxyTensors({"hidden_states": hidden_states.flatten(1)})
+            tensors = {"hidden_states": hidden_states.flatten(1).contiguous()}
+            if self.hc_pre_from_prev_sublayer:
+                if last_pre is None:
+                    raise RuntimeError("Missing mHC pre-mix at the PP boundary")
+                tensors["hc_pre"] = last_pre.contiguous()
+            if self.pp_c2_out is not None:
+                tensors.update(
+                    v41_pipeline.export_c2(
+                        attn_backend, self.end_layer - 1, len(input_ids), self.pp_c2_out
+                    )
+                )
+            return PPProxyTensors(tensors)
 
         pre_hc_head = hidden_states.flatten(1)
 
@@ -5255,7 +5294,7 @@ class DeepseekV4ForCausalLM(
         self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(quant_config)
         self.encoder_only_prefill = (
             get_disagg().dsv41_encoder_only_prefill
-            and get_disagg().disaggregation_mode == "prefill"
+            and get_disagg().disaggregation_mode != "decode"
         )
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
@@ -5333,8 +5372,8 @@ class DeepseekV4ForCausalLM(
                 logger,
                 "DeepSeek-V4.1 encoder-only Prefill materialized weights: "
                 f"full_layers=[{self.model.start_layer}, "
-                f"{self.model.encoder_only_boundary_layer}), "
-                f"boundary_layer={self.model.encoder_only_boundary_layer} "
+                f"{min(self.end_layer, self.model.encoder_only_boundary_layer)}), "
+                f"boundary_layer={self.model.encoder_only_boundary_layer if self.pp_group.is_last_rank else None} "
                 "(mHC pre-mix + Main-KV/Indexer-K producers only), "
                 "final_norm=False, lm_head=False, dspark=False, "
                 f"parameter_bytes={resident_bytes}",
@@ -5455,6 +5494,20 @@ class DeepseekV4ForCausalLM(
 
     def get_input_embeddings(self) -> nn.Module:
         return self.model.get_input_embeddings()
+
+    def prepare_dummy_pp_inputs(self, backend, tensors):
+        if self.config.model_type != "deepseek_v41" or self.pp_group.is_first_rank:
+            return
+        hidden = tensors["hidden_states"]
+        tensors["hc_pre"] = hidden.new_zeros(
+            (len(hidden), self.config.hc_mult), dtype=torch.float32
+        )
+        source = self.model.pp_c2_in
+        if source is not None:
+            from sglang.kernels.ops.attention.dsv4.pp_c2 import dummy_c2_inputs
+
+            selections = backend.forward_metadata.core_metadata.c2_sparse_page_indices
+            tensors.update(dummy_c2_inputs(source, selections))
 
     def set_dspark_layers_to_capture(self, layer_ids: List[int]) -> None:
         if not self.pp_group.is_last_rank:

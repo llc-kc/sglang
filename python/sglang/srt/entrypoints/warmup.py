@@ -46,6 +46,40 @@ async def execute_warmups(
         await _warmup_registry[warmup_name](disaggregation_mode, tokenizer_manager)
 
 
+@warmup("dsv41_replicas")
+async def dsv41_replicas(disaggregation_mode: str, tokenizer_manager: TokenizerManager):
+    """Warm all front lanes with the same deterministic prefill."""
+    from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule
+
+    if (
+        disaggregation_mode != "null"
+        or not get_parallel().enable_dsv41_pp_front_replication
+    ):
+        raise ValueError("dsv41_replicas requires standalone V4.1 PP front replication")
+    length = min(
+        4096,
+        get_schedule().max_prefill_tokens,
+        tokenizer_manager.model_config.context_len - 2,
+    )
+    ids = (
+        np.random.default_rng(924518)
+        .integers(min(65536, tokenizer_manager.model_config.vocab_size), size=length)
+        .tolist()
+    )
+    for rank in range(get_parallel().num_dp_ranks):
+        req = GenerateReqInput(
+            input_ids=ids,
+            routed_dp_rank=rank,
+            sampling_params={
+                "max_new_tokens": 0 if get_disagg().dsv41_encoder_only_prefill else 1,
+                "temperature": 0,
+            },
+        )
+        async for reply in tokenizer_manager.generate_request(req, None):
+            if reply["meta_info"]["finish_reason"]["type"] == "abort":
+                raise RuntimeError(f"V4.1 replica warmup failed on rank {rank}")
+
+
 @warmup("whisper_autodetect")
 async def whisper_autodetect(
     disaggregation_mode: str, tokenizer_manager: TokenizerManager

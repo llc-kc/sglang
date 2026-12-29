@@ -74,6 +74,12 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
     parallel layout and the GPUs are known."""
     cfg = resolving_view(server_args)
     raw = cfg.engram_config
+    if (
+        raw is None
+        and cfg.enable_dsv41_pp_front_replication
+        and envs.SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE.get()
+    ):
+        raw = {"placement": "cpu"}
     if model_config_of(server_args).hf_config.model_type != "deepseek_v41":
         if raw is not None:
             raise ValueError("--engram-config applies to DeepSeek-V4.1 only.")
@@ -361,7 +367,7 @@ def validate_deepseek_v41_encoder_only_prefill(server_args: ServerArgs) -> None:
     incompatible = (
         (
             "modes other than PD prefill/decode",
-            cfg.disaggregation_mode not in ("prefill", "decode"),
+            cfg.disaggregation_mode not in ("prefill", "decode") and cfg.pp_size == 1,
         ),
         ("PD role switching", cfg.enable_pd_role_switch),
         ("decode host receive", cfg.disaggregation_decode_host_receive_threshold < 1),
@@ -379,7 +385,7 @@ def validate_deepseek_v41_encoder_only_prefill(server_args: ServerArgs) -> None:
             "speculative decoding on prefill",
             not is_decode and cfg.speculative_algorithm is not None,
         ),
-        ("pipeline parallelism", cfg.pp_size != 1),
+        ("pipeline parallelism on decode", is_decode and cfg.pp_size != 1),
         (
             "context parallelism",
             cfg.enable_prefill_cp or cfg.attn_cp_size != 1 or cfg.dcp_size != 1,
@@ -444,6 +450,24 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "--enable-encoder-swa-bounded-replay requires DeepSeek-V4.1"
             )
         return
+    if cfg.pp_size > 1:
+        from sglang.srt.models.deepseek_common.v41_pipeline import (
+            c2_relay_source,
+            v41_partition,
+        )
+
+        config = model_config_of(server_args).hf_config
+        offsets = v41_partition(
+            config, cfg.pp_size, front=cfg.dsv41_encoder_only_prefill
+        )
+        if any(c2_relay_source(config, cut) is not None for cut in offsets[1:-1]):
+            if (
+                cfg.dsv4_attn_backend != "flashmla"
+                or envs.SGLANG_DSV4_KV_LAYOUT.get().lower() != "v4"
+            ):
+                raise ValueError(
+                    "V4.1 PP across shared C2 groups requires flashmla and SGLANG_DSV4_KV_LAYOUT=v4"
+                )
     if (
         cfg.dsv4_attn_backend == "trtllm"
         and cfg.cuda_graph_config.prefill.backend
@@ -508,7 +532,17 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             cfg.dsv4_attn_backend == "trtllm" and cfg.enable_encoder_swa_bounded_replay,
         ),
         ("two-batch overlap", cfg.enable_two_batch_overlap),
-        ("pipeline parallelism", cfg.pp_size > 1),
+        (
+            "PP outside single-lane eager CUDA execution",
+            cfg.pp_size > 1
+            and (
+                cfg.tp_size != 1
+                or cfg.speculative_algorithm is not None
+                or cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
+                or cfg.cuda_graph_config.decode.backend != Backend.DISABLED
+                or not get_platform().is_cuda
+            ),
+        ),
     )
     for feature, enabled in unsupported:
         if enabled:

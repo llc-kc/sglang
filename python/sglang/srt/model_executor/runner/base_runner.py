@@ -816,6 +816,10 @@ class BaseRunner(ABC):
 
         forward_batch = mr.prepare_dummy_forward_batch(forward_batch)
         mr.attn_backend.init_forward_metadata(forward_batch)
+        if get_parallel().pp_size > 1:
+            prepare = getattr(mr.model, "prepare_dummy_pp_inputs", None)
+            if prepare is not None:
+                prepare(mr.attn_backend, pp_proxy_tensors.tensors)
         if get_exec().features.enable_encoder_swa_bounded_replay:
             mr.token_to_kv_pool.request_window.initialize_dummy_history()
 

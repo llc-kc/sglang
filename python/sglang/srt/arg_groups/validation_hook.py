@@ -395,6 +395,18 @@ def check_server_args(server_args: Any):
 
     cfg = resolving_view(server_args)
 
+    if cfg.pp_cuda_ipc_slot_mib and (
+        cfg.pp_cuda_ipc_slot_mib < 0
+        or cfg.pp_size < 2
+        or cfg.nnodes != 1
+        or not envs.SGLANG_PP_COMM_OVERLAP.get()
+    ):
+        raise ValueError(
+            "--pp-cuda-ipc-slot-mib requires positive size, single-node PP and SGLANG_PP_COMM_OVERLAP=1"
+        )
+    if cfg.enable_dsv41_pp_front_replication and (cfg.pp_size < 2 or cfg.tp_size != 1):
+        raise ValueError("--enable-dsv41-pp-front-replication requires PP > 1 and TP1")
+
     # Check parallel size constraints (offset joiners run per-cohort tp_size).
     if not ep_offset_joiner_of(cfg):
         assert (cfg.tp_size * cfg.pp_size) % cfg.nnodes == 0, (
@@ -1079,6 +1091,11 @@ def validate_removed_options(server_args: Any):
         if message is not None:
             raise ValueError(f"--{field.replace('_', '-')}: {message}.")
     for name in os.environ:
+        if (
+            name == "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE"
+            and cfg.enable_dsv41_pp_front_replication
+        ):
+            continue
         if name in REMOVED_ENVS:
             raise ValueError(
                 f"Environment variable {name} was removed in SGLang 1.0; "
