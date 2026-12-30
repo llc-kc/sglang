@@ -129,6 +129,12 @@ for _mod, _fn in _TRITON_KERNELS:
 del _mod, _fn
 
 _register_op(
+    "quantization.dequant_fp8_mxfp8_swizzled",
+    KernelBackend.TRITON,
+    module="mxfp8_swizzled_triton",
+    capabilities=CUDA_ONLY,
+)
+_register_op(
     "quantization.mxfp8_quantize_swizzled",
     KernelBackend.TRITON,
     module="mxfp8_swizzled_triton",

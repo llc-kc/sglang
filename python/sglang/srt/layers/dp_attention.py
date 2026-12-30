@@ -54,6 +54,7 @@ else:
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
@@ -972,10 +973,11 @@ def _dp_gather_via_all_gatherv_fp8(
     global_tokens: torch.Tensor,
     local_real: torch.Tensor,
     sizes: List[int],
-):
+    *,
+    emit_mxfp8: bool = False,
+) -> Optional[Mxfp8SwizzledInput]:
     """fp8 wire format for the variable-length DP gather: quantize the local
-    rows per-token-group (the SAME group-128 quantization the MoE expert GEMMs
-    apply to their input downstream), gather payload (as uint8 — NCCL has no
+    rows in groups of 128, gather payload (as uint8 — NCCL has no
     fp8 dtype; the gatherv leg is broadcast-only so a byte view is safe) and
     scales in two output-buffered gatherv calls, then dequantize into the
     bf16 global buffer.  Zero pad rows quantize to (q=0, s=eps) and so
@@ -998,6 +1000,17 @@ def _dp_gather_via_all_gatherv_fp8(
     tp_group = get_parallel().tp_group
     tp_group.all_gatherv(q.view(torch.uint8), sizes=sizes, output=gq)
     tp_group.all_gatherv(s, sizes=sizes, output=gs)
+    # Fuse only after both collectives. The local consumer must never change
+    # the sequence of NCCL calls on an idle or differently padded rank.
+    if emit_mxfp8:
+        from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
+            dequant_fp8_mxfp8_swizzled,
+        )
+        from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
+
+        return Mxfp8SwizzledInput(
+            *dequant_fp8_mxfp8_swizzled(gq.view(torch.float8_e4m3fn), gs, global_tokens)
+        )
     _dequant_per_token_group_fp8_kernel[(rows,)](
         gq.view(torch.float8_e4m3fn),
         gs,
@@ -1061,7 +1074,9 @@ def _dp_gather_via_all_gatherv(
     forward_batch: ForwardBatch,
     is_partial: bool,
     sizes: List[int],
-):
+    *,
+    emit_mxfp8: bool = False,
+) -> Optional[Mxfp8SwizzledInput]:
     # attn_tp_size == 1: each DP rank contributes exactly `sizes[rank]` rows.
     # CRITICAL: the MoE downstream runs on the WHOLE `global_tokens` buffer
     # (M = global_tokens.shape[0]), so the gather MUST fill every row. We pad
@@ -1092,8 +1107,9 @@ def _dp_gather_via_all_gatherv(
         and global_tokens.dtype == torch.bfloat16
         and global_tokens.shape[-1] % _DP_GATHER_FP8_GROUP == 0
     ):
-        _dp_gather_via_all_gatherv_fp8(global_tokens, local_real, sizes)
-        return
+        return _dp_gather_via_all_gatherv_fp8(
+            global_tokens, local_real, sizes, emit_mxfp8=emit_mxfp8
+        )
     get_parallel().tp_group.all_gatherv(local_real, sizes=sizes, output=global_tokens)
 
 
@@ -1126,7 +1142,9 @@ def _dp_gather(
     forward_batch: ForwardBatch,
     is_partial: bool,
     cp_shard_counts: Optional[Sequence[int]] = None,
-):
+    *,
+    emit_mxfp8: bool = False,
+) -> Optional[Mxfp8SwizzledInput]:
     """Gather each DP group's rows into its slot of the global buffer.
 
     Under attention CP, without ``cp_shard_counts`` the CP ranks of a DP group
@@ -1158,10 +1176,14 @@ def _dp_gather(
         if _gatherv_sizes is None or sum(_gatherv_sizes) != global_tokens.shape[0]:
             _gatherv_sizes = _dp_gatherv_sizes(forward_batch)
         if _gatherv_sizes is not None and sum(_gatherv_sizes) == global_tokens.shape[0]:
-            _dp_gather_via_all_gatherv(
-                global_tokens, local_tokens, forward_batch, is_partial, _gatherv_sizes
+            return _dp_gather_via_all_gatherv(
+                global_tokens,
+                local_tokens,
+                forward_batch,
+                is_partial,
+                _gatherv_sizes,
+                emit_mxfp8=emit_mxfp8,
             )
-            return
     if (
         forward_batch.dp_padding_mode is not None
         and forward_batch.dp_padding_mode.is_max_len()
@@ -1254,13 +1276,16 @@ def dp_gather_replicate(
     local_tokens: torch.Tensor,
     forward_batch: ForwardBatch,
     cp_shard_counts: Optional[Sequence[int]] = None,
-):
-    _dp_gather(
+    *,
+    emit_mxfp8: bool = False,
+) -> Optional[Mxfp8SwizzledInput]:
+    return _dp_gather(
         global_tokens,
         local_tokens,
         forward_batch,
         is_partial=False,
         cp_shard_counts=cp_shard_counts,
+        emit_mxfp8=emit_mxfp8,
     )
 
 

@@ -119,6 +119,7 @@ class MoeRowTransport(ComputeTransport):
         cp_return_contiguous=False,
         use_cp=None,
         moe_gather=None,
+        try_gather_mxfp8=False,
         attn_scatter=None,
     ):
         self.moe_a2a_backend = get_moe_a2a_backend()
@@ -161,6 +162,7 @@ class MoeRowTransport(ComputeTransport):
         mlp_reduce_scatter = _use_cp or dp_return is not None
         # A replicated shared expert can run on local rows before the gather;
         # its output is added after returning the routed experts' local slice.
+        self.gathered_mxfp8 = None
         _shared_local = None
         do_shared_local = _use_tp_moe_gather and shared_expert_runs_locally(moe)
         if _use_cp:
@@ -208,6 +210,25 @@ class MoeRowTransport(ComputeTransport):
                     dp_gather_replicate(
                         hidden_states, local_hidden_states, forward_batch
                     )
+            elif try_gather_mxfp8 and not do_shared_local:
+                from sglang.srt.layers.quantization.mxfp8_input import (
+                    batch_invariant_or_deterministic,
+                )
+
+                global_hidden = get_global_dp_buffer(get_parallel().tp_group)
+                self.gathered_mxfp8 = dp_gather_replicate(
+                    global_hidden,
+                    hidden_states,
+                    forward_batch,
+                    emit_mxfp8=(
+                        global_hidden.shape[1] == 5120
+                        and global_hidden.is_contiguous()
+                        and moe._accepts_mxfp8_quant_once
+                        and not batch_invariant_or_deterministic()
+                        and not torch.compiler.is_compiling()
+                    ),
+                )
+                hidden_states = global_hidden
             else:
                 # Attention TP has already reduced these rows; gather replicas.
                 hidden_states = dp_gather(hidden_states, forward_batch)
@@ -326,6 +347,7 @@ class MoeRowTransport(ComputeTransport):
 
     def release(self):
         self.input = self._shared_local = self._a2a_scatter_chunks = None
+        self.gathered_mxfp8 = None
 
 
 def _tbo_gather_moe_input(moe, local, batch, sub, do_shared_local):

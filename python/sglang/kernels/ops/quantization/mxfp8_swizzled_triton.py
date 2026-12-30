@@ -18,6 +18,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.quantization.mxfp8_epilogue import ue8m0_scale
+
 _E4M3 = torch.float8_e4m3fn
 
 
@@ -134,7 +136,68 @@ def mxfp8_quantize_swizzled(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     return q, s
 
 
+@triton.jit
+def _dequant_fp8_mxfp8_kernel(
+    X, Scale, BF16, Q, SF, rows, K: tl.constexpr, BLOCK: tl.constexpr
+):
+    row = tl.program_id(0) // (K // BLOCK)
+    block = tl.program_id(0) % (K // BLOCK)
+    groups = block * (BLOCK // 32) + tl.arange(0, BLOCK // 32)
+    sf_idx = _mx_scale_offsets(row, groups, K // 128)
+    if row < rows:
+        offset = row.to(tl.int64) * K + block * BLOCK + tl.arange(0, BLOCK)
+        x = tl.load(X + offset).to(tl.float32)
+        scale = tl.load(
+            Scale
+            + row * (K // 128)
+            + block * (BLOCK // 128)
+            + tl.arange(0, BLOCK // 128)
+        )
+        # Both consumers must see the original gather's BF16 rounding.
+        y = (tl.reshape(x, (BLOCK // 128, 128)) * scale[:, None]).to(tl.bfloat16)
+        tl.store(BF16 + offset, tl.reshape(y, (BLOCK,)))
+        v = tl.reshape(y.to(tl.float32), (BLOCK // 32, 32))
+        sf, inv = ue8m0_scale(tl.max(tl.abs(v), 1))
+        q = (v * inv[:, None]).to(tl.float8e4nv)
+        tl.store(Q + offset, tl.reshape(q, (BLOCK,)))
+        tl.store(SF + sf_idx, sf.to(tl.uint8))
+    else:
+        tl.store(SF + sf_idx, 0)
+
+
+def dequant_fp8_mxfp8_swizzled(
+    x: torch.Tensor, scales: torch.Tensor, out: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Decode group-128 FP8 into BF16 out and return its group-32 MXFP8 view."""
+    rows, k = x.shape
+    if not (
+        x.dtype == _E4M3
+        and x.is_cuda
+        and x.device == scales.device == out.device
+        and x.is_contiguous()
+        and out.is_contiguous()
+        and out.dtype == torch.bfloat16
+        and out.shape == x.shape
+        and scales.dtype == torch.float32
+        and scales.is_contiguous()
+        and scales.shape == (rows, k // 128)
+        and k == 5120
+    ):
+        raise ValueError(
+            "Expected contiguous CUDA [M,5120] E4M3/BF16 and [M,40] FP32 scales"
+        )
+    q, sf = _alloc(rows, k, x.device, zero_scales=False)
+    if rows:
+        block = 1024
+        grid = (triton.cdiv(rows, 128) * 128 * (k // block),)
+        _dequant_fp8_mxfp8_kernel[grid](
+            x, scales, out, q, sf, rows, k, block, num_warps=2
+        )
+    return q, sf
+
+
 __all__ = [
+    "dequant_fp8_mxfp8_swizzled",
     "can_use_mxfp8_swizzled",
     "mxfp8_quantize_swizzled",
 ]

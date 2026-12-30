@@ -47,6 +47,7 @@ class TestHcConsumer(unittest.TestCase):
         torch.nn.Module.__init__(model)
         model.layers = torch.nn.ModuleList([Layer(1.0), Layer(2.0)])
         model.start_layer, model.end_layer = 0, 2
+        model.encoder_only_boundary_layer = None
         model.pp_group = SimpleNamespace(world_size=1)
         model.engram_hasher = model.late_layer_start = None
         model.dspark_layers_to_capture = [1]

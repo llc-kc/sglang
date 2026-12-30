@@ -545,13 +545,18 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
         from sglang.srt.layers.quantization.batch_invariant_quant import (
             use_flashinfer_bi_quantizers,
         )
+        from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 
-        x, input_sf = mxfp8_quantize(
-            x,
-            is_sf_swizzled_layout=True,
-            alignment=32,
-            batch_invariant=use_flashinfer_bi_quantizers(x.device),
-        )
+        prepared = dispatch_output.hidden_states_pre_quant
+        if isinstance(prepared, Mxfp8SwizzledInput) and not do_pad:
+            x, input_sf = prepared
+        else:
+            x, input_sf = mxfp8_quantize(
+                x,
+                is_sf_swizzled_layout=True,
+                alignment=32,
+                batch_invariant=use_flashinfer_bi_quantizers(x.device),
+            )
         fc1_expert_weights = fc1_expert_weights.view(torch.int64)
         fc2_expert_weights = fc2_expert_weights.view(torch.int64)
         quant_scales = [

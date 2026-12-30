@@ -522,6 +522,7 @@ class MoeTransport(MoeRowTransport):
             boundary_reduction=layer.boundary_reduction,
             cp_return_contiguous=layer.config.model_type == "deepseek_v41",
             use_cp=cp,
+            try_gather_mxfp8=getattr(layer.mlp, "_try_mxfp8_quant_once", False),
             moe_gather=not cp
             and TokenAxis.ATTN_DP in rows.source.sharded - rows.compute.sharded,
             attn_scatter=not cp

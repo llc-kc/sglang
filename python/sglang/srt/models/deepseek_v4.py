@@ -3908,6 +3908,7 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
                 input_ids=transport.input_ids,
                 input_ids_global=transport.input_ids_global,
                 skip_shared_experts=transport.do_shared_local,
+                gathered_mxfp8=transport.gathered_mxfp8,
                 return_moe_output=transport.return_moe_output,
                 leave_output_sum=True,
             )

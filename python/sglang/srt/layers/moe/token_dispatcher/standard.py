@@ -67,7 +67,7 @@ class StandardDispatchOutput(NamedTuple):
     topk_output: TopKOutput
     # Pre-quantized activation for ``hidden_states``, which itself stays bf16:
     # either a (q, scale) pair (per-token-group-128 fp8, q rows padded to a
-    # multiple of 4) or an ``Mxfp8RoutedInputPreQuant``.
+    # multiple of 4), Mxfp8SwizzledInput, or Mxfp8RoutedInputPreQuant.
     hidden_states_pre_quant: Optional[Tuple] = None
 
     @property

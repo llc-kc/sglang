@@ -163,6 +163,7 @@ from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     maybe_fuse_routed_scale_and_shared_add,
     routed_hidden_size,
 )
+from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.srt.layers.quantization.unquant import prefer_bf16_splitk_over_fused_a
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
@@ -224,6 +225,7 @@ from sglang.srt.runtime_context import (
     LoRABatchLayout,
     attention_backends,
     get_device,
+    get_disagg,
     get_exec,
     get_forward,
     get_lora,
@@ -472,10 +474,8 @@ class DeepseekV2MLP(nn.Module):
             return out
 
         if gateup_pre_quant is not None:
-            # SGLANG_OPT_MOE_QUANT_ONCE: reuse the caller's per-token-group-128
-            # fp8 (q, scale) of x for the gate_up GEMM instead of re-quantizing
-            # inside the fp8 linear method. q rows may be padded to a multiple
-            # of 4; the caller slices the MLP output back.
+            # The caller supplies either swizzled MXFP8 or group-128 FP8
+            # and trims any row padding after the MLP.
             gate_up, _ = self.gate_up_proj(gateup_pre_quant)
         else:
             if (
@@ -1148,6 +1148,20 @@ class DeepseekV2MoE(nn.Module):
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
+        # Prefer MXFP8 from FP8 Gatherv. Otherwise quantize once at MoE entry.
+        self._try_mxfp8_quant_once = (
+            is_deepseek_v4
+            and not is_nextn
+            and get_disagg().dsv41_encoder_only_prefill
+            and get_disagg().disaggregation_mode == "prefill"
+            and get_platform().is_sm120
+            and self.tp_size == self.moe_ep_size == get_parallel().attn_dp_size == 2
+            and self.moe_a2a_backend.is_none()
+            and self.moe_runner_backend.is_flashinfer_mxfp4()
+            and not self._fuse_shared_experts_inside_sbo
+            and self.num_fused_shared_experts == 0
+            and self.shared_experts is not None
+        )
 
         if get_moe_runner_backend().is_gluon():
             if getattr(config, "model_type", None) != "glm_moe_dsa":
@@ -1211,6 +1225,7 @@ class DeepseekV2MoE(nn.Module):
         skip_shared_experts: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
+        gathered_mxfp8: Optional[Mxfp8SwizzledInput] = None,
     ) -> Union[torch.Tensor, MoEOutput]:
         """``return_moe_output`` asks for the pieces unmerged, as `MoEOutput`; only
         the TP paths honor it. Distinct from `get_forward().defer_moe_finalize`,
@@ -1307,6 +1322,7 @@ class DeepseekV2MoE(nn.Module):
                     use_vision_topk=use_vision_topk,
                     return_moe_output=return_moe_output,
                     leave_output_sum=leave_output_sum,
+                    gathered_mxfp8=gathered_mxfp8,
                 )
         else:
             return self.forward_deepep(
@@ -1611,6 +1627,7 @@ class DeepseekV2MoE(nn.Module):
         use_vision_topk: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
+        gathered_mxfp8: Optional[Mxfp8SwizzledInput] = None,
     ) -> Union[torch.Tensor, MoEOutput]:
         if self.shared_experts is not None and use_intel_amx_backend(
             self.shared_experts.gate_up_proj
@@ -1624,11 +1641,13 @@ class DeepseekV2MoE(nn.Module):
         if hidden_states.shape[0] > 0:
             # Quantize-once (SGLANG_OPT_MOE_QUANT_ONCE): only worthwhile when
             # the shared expert also runs here on the same tensor.
-            pre_quant_input = (
-                None
-                if skip_shared_experts
-                else self._maybe_quant_moe_input_once(hidden_states)
-            )
+            pre_quant_input = None
+            if not skip_shared_experts:
+                pre_quant_input = (
+                    gathered_mxfp8
+                    if gathered_mxfp8 is not None
+                    else self._maybe_quant_moe_input_once(hidden_states)
+                )
             if (
                 not defer_shared
                 and not self._fuse_shared_experts_inside_sbo
@@ -2104,6 +2123,28 @@ class DeepseekV2MoE(nn.Module):
         else:
             return None
 
+    @cached_property
+    def _accepts_mxfp8_quant_once(self) -> bool:
+        # Resolve after weight loading. Standard dispatch may remap expert IDs,
+        # but must preserve the BF16 rows and their order.
+        from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
+        from sglang.srt.layers.quantization.mxfp8_input import (
+            accepts_mxfp8_swizzled_input,
+        )
+
+        gate_up = self.shared_experts.gate_up_proj
+        experts = self.experts
+        return (
+            isinstance(experts, FusedMoE)
+            and isinstance(experts.dispatcher, StandardDispatcher)
+            and not experts.dispatcher.fp4_allgather
+            and not experts.moe_runner_config.apply_router_weight_on_input
+            and getattr(experts, "_dsv4_mxfp4_backend", None)
+            == "flashinfer_cutlass_sm120"
+            and accepts_mxfp8_swizzled_input(gate_up)
+            and gate_up.quant_method.mxfp8_dense_backend.is_flashinfer_cutlass()
+        )
+
     def _moe_quant_once_enabled(self) -> bool:
         """SGLANG_OPT_MOE_QUANT_ONCE: quantize the (dp-gathered) MoE input to
         per-token-group-128 fp8 once per layer and feed both the fused shared
@@ -2211,11 +2252,38 @@ class DeepseekV2MoE(nn.Module):
     def _maybe_quant_moe_input_once(
         self, hidden_states: torch.Tensor
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-        """Quantize hidden_states once (per-token-group-128 fp8, rows padded to
-        a multiple of 4, column-major scales) for both the shared-expert GEMM
-        and the routed dispatch, or return None when ineligible."""
+        """Share a swizzled MXFP8 or padded group-128 FP8 input when eligible."""
         if hidden_states.shape[0] == 0 or hidden_states.dtype != torch.bfloat16:
             return None
+        if (
+            self._try_mxfp8_quant_once
+            and self._accepts_mxfp8_quant_once
+            and hidden_states.is_cuda
+            and hidden_states.ndim == 2
+            and hidden_states.is_contiguous()
+            and hidden_states.shape[1]
+            == self.shared_experts.gate_up_proj.weight.shape[1]
+            and not get_is_capture_mode()
+            and not is_in_tc_piecewise_cuda_graph()
+            and not torch.compiler.is_compiling()
+        ):
+            from sglang.srt.layers.quantization.batch_invariant_quant import (
+                use_flashinfer_bi_quantizers,
+            )
+            from sglang.srt.layers.quantization.fp8_utils import (
+                flashinfer_mxfp8_quantize,
+            )
+
+            # Match gate_up's quantizer. SM120 CUTLASS consumes the same
+            # 128x4 UE8M0 layout without repacking or changing the BF16 router.
+            return Mxfp8SwizzledInput(
+                *flashinfer_mxfp8_quantize(
+                    hidden_states,
+                    is_sf_swizzled_layout=True,
+                    alignment=32,
+                    batch_invariant=use_flashinfer_bi_quantizers(hidden_states.device),
+                )
+            )
         if not self._moe_quant_once_enabled():
             return None
         if is_in_tc_piecewise_cuda_graph():
