@@ -1478,6 +1478,30 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     ids.extend(sources)
         return ids
 
+    def full_encoder_transfer_layer_ids(self) -> tuple[list[int], list[int]]:
+        """Canonical (kv_layer_ids, swa_layer_ids) of a PP1 encoder-only decode peer."""
+        full_sources = collect_sources_by_ratio(
+            self.compression_ratios,
+            self.kv_source_layers,
+            range(len(self.compression_ratios)),
+        )
+        split_indexer = any(
+            pool.index_k_with_scale_buffer is None
+            for ratio, pool in self.index_pools.items()
+            if ratio in (1, 2)
+        )
+        kv_ids: list[int] = []
+        for ratio in (1, 2):
+            sources = full_sources.get(ratio, [])
+            if not sources:
+                continue
+            kv_ids.extend(sources)
+            kv_ids.extend(sources)
+            if split_indexer:
+                kv_ids.extend(sources)
+        swa_end = max(self.kv_source_layers) if self.kv_source_layers else 0
+        return kv_ids, list(range(swa_end))
+
     def get_contiguous_buf_infos(self) -> Tuple[List[int], List[int], List[int]]:
         data_ptrs: List[int] = []
         data_lens: List[int] = []
@@ -2364,13 +2388,15 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
 
     def pd_index_k_page_sizes(self, kv_data_ptrs: List[int]) -> List[int]:
         """Match the actual registered order, including any appended draft buffers."""
+        sources_by_ratio = getattr(self, "sources_by_ratio", None)
         pages = {
             buf.data_ptr(): pool.page_size
             for ratio, pool in self.index_pools.items()
             if ratio in (1, 2)
             for i, buf in enumerate(pool.contiguous_page_row_buffers())
             # A PP consumer's C2 mirror has no transferable Indexer-K.
-            if self.sources_by_ratio[ratio][i % len(self.sources_by_ratio[ratio])]
+            if sources_by_ratio is None
+            or sources_by_ratio[ratio][i % len(sources_by_ratio[ratio])]
             >= self._stage_start
         }
         if not pages.keys() <= set(kv_data_ptrs):

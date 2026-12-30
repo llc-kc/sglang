@@ -5507,7 +5507,8 @@ class DeepseekV4ForCausalLM(
             from sglang.kernels.ops.attention.dsv4.pp_c2 import dummy_c2_inputs
 
             selections = backend.forward_metadata.core_metadata.c2_sparse_page_indices
-            tensors.update(dummy_c2_inputs(source, selections))
+            kv_layout = backend.token_to_kv_pool.kv_pools[2].kv_layout
+            tensors.update(dummy_c2_inputs(source, selections, kv_layout=kv_layout))
 
     def set_dspark_layers_to_capture(self, layer_ids: List[int]) -> None:
         if not self.pp_group.is_last_rank:

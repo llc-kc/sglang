@@ -129,7 +129,14 @@ def _c2_pages(backend, layer, rows):
     pool = pools.kv_pools[2]
     core = backend.forward_metadata.core_metadata
     if (
-        pool.kv_layout != KVLayout.V4
+        pool.kv_layout
+        not in (
+            KVLayout.V4,
+            KVLayout.V41,
+            KVLayout.V41_FP4,
+            KVLayout.V41_NEW,
+            KVLayout.V41_FP4_NEW,
+        )
         or pool.page_size * 2 != core.page_size
         or core.c2_out_loc is None
         or core.c2_sparse_page_indices is None
@@ -138,10 +145,15 @@ def _c2_pages(backend, layer, rows):
         or len(core.page_table) != rows
     ):
         raise RuntimeError(
-            f"C2 PP layer {layer} needs V4 metadata for {rows} local rows, "
+            f"C2 PP layer {layer} needs V4/V4.1 metadata for {rows} local rows, "
             f"got {core.page_table.shape} pages, layout {pool.kv_layout}"
         )
-    return core, pools.get_extra_key_buffer(layer).view(torch.uint8), pool.page_size
+    return (
+        core,
+        pools.get_extra_key_buffer(layer).view(torch.uint8),
+        pool.page_size,
+        pool.kv_layout,
+    )
 
 
 def export_c2(backend, layer, rows, source):
@@ -150,7 +162,7 @@ def export_c2(backend, layer, rows, source):
         return {}
     from sglang.kernels.ops.attention.dsv4.pp_c2 import relocate, translate
 
-    core, cache, page = _c2_pages(backend, layer, rows)
+    core, cache, page, kv_layout = _c2_pages(backend, layer, rows)
     raw = core.c2_sparse_raw_indices
     if raw is None:
         raw = translate(
@@ -163,7 +175,9 @@ def export_c2(backend, layer, rows, source):
         )
     return {
         f"c2_indices_{source}": raw.contiguous(),
-        f"c2_rows_{source}": relocate(cache, core.c2_out_loc, page),
+        f"c2_rows_{source}": relocate(
+            cache, core.c2_out_loc, page, kv_layout=kv_layout
+        ),
     }
 
 
@@ -173,7 +187,7 @@ def import_c2(backend, layer, rows, source, tensors):
         return
     from sglang.kernels.ops.attention.dsv4.pp_c2 import relocate, translate
 
-    core, cache, page = _c2_pages(backend, layer, rows)
+    core, cache, page, kv_layout = _c2_pages(backend, layer, rows)
     raw = tensors[f"c2_indices_{source}"]
     payload = tensors[f"c2_rows_{source}"]
     translate(
@@ -187,4 +201,4 @@ def import_c2(backend, layer, rows, source, tensors):
     )
     if core.c2_sparse_raw_indices is not None:
         core.c2_sparse_raw_indices.copy_(raw)
-    relocate(cache, core.c2_out_loc, page, payload)
+    relocate(cache, core.c2_out_loc, page, payload, kv_layout=kv_layout)

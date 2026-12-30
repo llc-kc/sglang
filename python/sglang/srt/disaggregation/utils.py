@@ -2199,6 +2199,13 @@ def setup_page_row_kv_args(
         # Both roles must understand the per-buffer REGISTER extension, even
         # when the headerless transport is forced. Old peers compare this tag.
         kv_args.kv_layout += ",index_k:fp4_paged_v1"
+        if dsv41_encoder_only_prefill_enabled() and hasattr(
+            token_to_kv_pool, "kv_source_layers"
+        ):
+            (
+                kv_args.dsv41_full_kv_layer_ids,
+                kv_args.dsv41_full_swa_layer_ids,
+            ) = token_to_kv_pool.full_encoder_transfer_layer_ids()
 
     kv_args.main_kv_page_row = (
         isinstance(token_to_kv_pool, MiniMaxM3Nvfp4KVPool)

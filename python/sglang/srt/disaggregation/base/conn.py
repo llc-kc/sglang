@@ -74,6 +74,10 @@ class KVArgs:
     kv_layout: Optional[str] = None
     # CUDA C1/C2 FP4 Index-K slots per physical page, zero for other KV entries.
     index_k_page_sizes: Optional[List[int]] = None
+    # Canonical PP1 encoder-only decode layer IDs, for pairing PP>1 prefill with
+    # an older PP1 decode peer that omits explicit kv/state layer IDs.
+    dsv41_full_kv_layer_ids: Optional[List[int]] = None
+    dsv41_full_swa_layer_ids: Optional[List[int]] = None
     host_kv_data_ptrs: Optional[List[int]] = None
     host_kv_data_lens: Optional[List[int]] = None
     host_kv_item_lens: Optional[List[int]] = None

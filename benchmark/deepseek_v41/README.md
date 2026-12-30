@@ -59,7 +59,8 @@ Partition counts exclude the partial layer 20, which always lives on the last
 rank. Each stage runs TP1 with eager CUDA. A consumer imports compressed rows
 and translates Top-K positions into local pages. Only the producer sends the
 corresponding Main-KV and Indexer-K buffers to decode. Use FlashMLA with
-`SGLANG_DSV4_KV_LAYOUT=v4` for these splits.
+`SGLANG_DSV4_KV_LAYOUT=v41` (matching B200/B300 `flashmla_mega` decode for
+heterogeneous PD) or `v4` for these splits.
 
 The script uses CPU Engram tables and two 1280 MiB CUDA IPC slots per sending
 stage. IPC requires peer access on adjacent GPUs and

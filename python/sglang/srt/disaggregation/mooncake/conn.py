@@ -975,6 +975,41 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
         return None
 
+    def _fill_legacy_dsv41_decode_layer_ids(
+        self, decode_kv_args: KVArgsRegisterInfo
+    ) -> None:
+        """Infer canonical PP1 encoder-only decode layer IDs when a peer omits them."""
+        full_kv = getattr(self.kv_args, "dsv41_full_kv_layer_ids", None)
+        if (
+            full_kv
+            and self.kv_args.kv_layer_ids
+            and not decode_kv_args.dst_kv_layer_ids
+            and len(decode_kv_args.dst_kv_ptrs) == len(full_kv)
+        ):
+            decode_kv_args.dst_kv_layer_ids = list(full_kv)
+        full_swa = getattr(self.kv_args, "dsv41_full_swa_layer_ids", None)
+        if not full_swa:
+            return
+        state_types = getattr(self.kv_args, "state_types", None) or []
+        state_layer_ids = getattr(self.kv_args, "state_layer_ids", None) or []
+        for i, st in enumerate(state_types):
+            if st != StateType.SWA:
+                continue
+            if i >= len(state_layer_ids) or not state_layer_ids[i]:
+                continue
+            if (
+                i < len(decode_kv_args.dst_state_layer_ids)
+                and decode_kv_args.dst_state_layer_ids[i]
+            ):
+                continue
+            if (
+                i < len(decode_kv_args.dst_state_data_ptrs)
+                and len(decode_kv_args.dst_state_data_ptrs[i]) == len(full_swa)
+            ):
+                while len(decode_kv_args.dst_state_layer_ids) <= i:
+                    decode_kv_args.dst_state_layer_ids.append([])
+                decode_kv_args.dst_state_layer_ids[i] = list(full_swa)
+
     def _publish_peer_registration(
         self, mooncake_session_id: str, decode_kv_args: KVArgsRegisterInfo
     ) -> Optional[str]:
@@ -984,10 +1019,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         previous registration's verdict still stands. Returns the rejection
         reason, if any.
         """
+        self._fill_legacy_dsv41_decode_layer_ids(decode_kv_args)
         index_k_repages = None
         try:
             index_k_repages = self._index_k_repages(decode_kv_args)
-        except (ValueError, IndexError, AssertionError) as exc:
+        except (ValueError, IndexError, AssertionError, RuntimeError) as exc:
             kv_layout_mismatch = f"PD KV layout mismatch (Index-K): {exc}"
         else:
             kv_layout_mismatch = self._kv_layout_mismatch(decode_kv_args)

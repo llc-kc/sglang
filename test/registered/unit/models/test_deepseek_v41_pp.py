@@ -116,6 +116,37 @@ class PipelineTest(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "Missing"):
             pool.pd_index_k_page_sizes([42, 100])
 
+    def test_legacy_pp1_decode_layer_id_inference(self):
+        from sglang.srt.disaggregation.base.conn import StateType
+        from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+        pool = object.__new__(DeepSeekV4TokenToKVPool)
+        pool.compression_ratios = [0, 0] + [2] * 18 + [1] * 20
+        pool.kv_source_layers = [2, 8, 14, 20]
+        pool.index_pools = {2: SimpleNamespace(index_k_with_scale_buffer=[])}
+        kv_ids, swa_ids = pool.full_encoder_transfer_layer_ids()
+        self.assertEqual(kv_ids, [20, 20, 2, 8, 14, 2, 8, 14])
+        self.assertEqual(swa_ids, list(range(20)))
+
+        mgr = object.__new__(MooncakeKVManager)
+        mgr.kv_args = SimpleNamespace(
+            kv_layer_ids=[8, 8],
+            state_types=[StateType.SWA],
+            state_layer_ids=[[5, 6, 7, 8, 9]],
+            dsv41_full_kv_layer_ids=kv_ids,
+            dsv41_full_swa_layer_ids=swa_ids,
+        )
+        info = SimpleNamespace(
+            dst_kv_ptrs=list(range(8)),
+            dst_kv_layer_ids=[],
+            dst_state_data_ptrs=[list(range(20))],
+            dst_state_layer_ids=[],
+        )
+        mgr._fill_legacy_dsv41_decode_layer_ids(info)
+        self.assertEqual(info.dst_kv_layer_ids, kv_ids)
+        self.assertEqual(info.dst_state_layer_ids, [swa_ids])
+
     def test_irregular_global_balance(self):
         # The last stage can mask an earlier peak. The best squared cost
         # for peak 6 is 85 (2, 3, 6, 6), not 87 (5, 5, 1, 6).

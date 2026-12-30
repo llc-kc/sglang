@@ -461,12 +461,18 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             config, cfg.pp_size, front=cfg.dsv41_encoder_only_prefill
         )
         if any(c2_relay_source(config, cut) is not None for cut in offsets[1:-1]):
-            if (
-                cfg.dsv4_attn_backend != "flashmla"
-                or envs.SGLANG_DSV4_KV_LAYOUT.get().lower() != "v4"
+            if cfg.dsv4_attn_backend not in (
+                "flashmla",
+                "flashmla_mega",
+            ) or envs.SGLANG_DSV4_KV_LAYOUT.get().lower() not in (
+                "auto",
+                "v4",
+                "v41",
+                "v41_new",
             ):
                 raise ValueError(
-                    "V4.1 PP across shared C2 groups requires flashmla and SGLANG_DSV4_KV_LAYOUT=v4"
+                    "V4.1 PP across shared C2 groups requires flashmla/flashmla_mega "
+                    "and SGLANG_DSV4_KV_LAYOUT in (auto, v4, v41, v41_new)"
                 )
     if (
         cfg.dsv4_attn_backend == "trtllm"

@@ -5,8 +5,10 @@ from types import SimpleNamespace
 
 from sglang.srt.arg_groups.deepseek_v4_hook import (
     validate_deepseek_v41_encoder_only_prefill,
+    validate_deepseek_v41_features,
 )
 from sglang.srt.arg_groups.overrides import resolving_view
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -27,6 +29,7 @@ def _v41_config(**overrides):
         hc_pre_from_prev_sublayer=True,
         kv_source_layer_ids=[2, 8, 14, 20],
         index_source_layer_ids=[2, 8, 14, 20, 23, 27, 31, 35],
+        candidate_source_layer_id=20,
         engram_layer_ids=[1, 13],
         window_size=128,
         compress_ratios=[0, 0] + [2] * 18 + [1] * 20 + [0] * 3,
@@ -39,11 +42,14 @@ class TestDsv41EncoderOnlyPrefillArgs(CustomTestCase):
     def make_args(self, role, config=None, **fields):
         fields.setdefault("enable_decoder_swa_bounded_replay", role == "decode")
         fields.setdefault("disaggregation_transfer_backend", "mooncake")
+        fields.setdefault(
+            "cuda_graph_config",
+            CudaGraphConfig(prefill=PhaseConfig(backend="disabled")),
+        )
         args = ServerArgs(
             model_path="dummy",
             dsv41_encoder_only_prefill=True,
             disaggregation_mode=role,
-            cuda_graph_config=CudaGraphConfig(prefill=PhaseConfig(backend="disabled")),
             **fields,
         )
         # Checkpoint metadata without loading weights or downloading a model.
@@ -98,6 +104,50 @@ class TestDsv41EncoderOnlyPrefillArgs(CustomTestCase):
             validate_deepseek_v41_encoder_only_prefill(
                 self.make_args("decode", pp_size=2)
             )
+
+    def test_pipeline_c2_kv_layouts(self):
+        from unittest.mock import patch
+
+        cuda = SimpleNamespace(is_cuda=True, is_hip=False)
+        for width in (2, 4):
+            for layout in ("auto", "v4", "v41", "v41_new"):
+                args = self.make_args(
+                    "prefill",
+                    pp_size=width,
+                    dsv4_attn_backend="flashmla",
+                    enable_decoder_swa_bounded_replay=False,
+                    cuda_graph_config=CudaGraphConfig(
+                        prefill=PhaseConfig(backend="disabled"),
+                        decode=PhaseConfig(backend="disabled"),
+                    ),
+                )
+                with (
+                    patch(
+                        "sglang.srt.arg_groups.deepseek_v4_hook.get_platform",
+                        return_value=cuda,
+                    ),
+                    envs.SGLANG_DSV4_KV_LAYOUT.override(layout),
+                ):
+                    validate_deepseek_v41_features(args)
+            bad = self.make_args(
+                "prefill",
+                pp_size=width,
+                dsv4_attn_backend="trtllm",
+                enable_decoder_swa_bounded_replay=False,
+                cuda_graph_config=CudaGraphConfig(
+                    prefill=PhaseConfig(backend="disabled"),
+                    decode=PhaseConfig(backend="disabled"),
+                ),
+            )
+            with (
+                patch(
+                    "sglang.srt.arg_groups.deepseek_v4_hook.get_platform",
+                    return_value=cuda,
+                ),
+                envs.SGLANG_DSV4_KV_LAYOUT.override("v41"),
+                self.assertRaisesRegex(ValueError, "shared C2 groups"),
+            ):
+                validate_deepseek_v41_features(bad)
 
     def test_rejects_unsupported_features(self):
         for role, fields, message in (
