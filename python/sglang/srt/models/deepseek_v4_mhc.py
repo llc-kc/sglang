@@ -799,14 +799,22 @@ def _compute_triplet(
 def _can_use_mega_mhc(cfg: HcConfig) -> bool:
     """Opt-in single-pass Mega-mHC prefill.
 
-    SM100 keeps DeepGEMM. gfx950 DeepSeek-V4.1 (hc_mult 4, hidden 5120) uses
-    aiter ``flydsl_mega_mhc`` and must not also take the fused HIP boundary.
-    Context-parallel prefill is unsupported on both.
+    SM100 keeps DeepGEMM. SM120 uses the single-pass JIT CUDA kernel
+    ``mhc_mega_sm120`` (hc_mult 4, hidden 5120). gfx950 DeepSeek-V4.1
+    (hc_mult 4, hidden 5120) uses aiter ``flydsl_mega_mhc`` and must not also
+    take the fused HIP boundary. Context-parallel prefill is unsupported.
     """
     if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get() or cfg.cp_prefill:
         return False
     if _is_hip:
         return _is_gfx95_supported and cfg.mult == 4 and cfg.hidden == 5120
+    if get_platform().is_sm120:
+        return (
+            cfg.pre_from_prev
+            and cfg.mult == 4
+            and cfg.hidden == 5120
+            and not is_batch_invariant_mode_enabled()
+        )
     return get_platform().is_sm100
 
 
@@ -865,9 +873,9 @@ def _hip_flydsl_mega_mhc(
 
 
 def can_use_mega_closed_seam(hc: HcSubLayer) -> bool:
-    """Whether gfx950 Mega-mHC can run this hyper-connection at a closed seam."""
+    """Whether Mega-mHC can run this hyper-connection at a closed seam."""
     return (
-        _is_hip
+        (_is_hip or get_platform().is_sm120)
         and _can_use_mega_mhc(hc.cfg)
         and make_boundary(hc.norm, accepts_mxfp8=False).norm_fusable
     )
@@ -885,6 +893,26 @@ def mega_closed_seam(hc: HcSubLayer, state: HcState, extend: bool) -> HcState:
         or state.residual.shape[0] == 0
     ):
         return state
+    if get_platform().is_sm120:
+        from sglang.kernels.ops.layernorm.mhc_mega_sm120 import (
+            mhc_mega_closed_seam_sm120,
+        )
+
+        normalized, stats, _, _ = mhc_mega_closed_seam_sm120(
+            state.residual,
+            state.pre,
+            hc.fn,
+            hc.scale,
+            hc.base,
+            hc.norm.weight,
+            hc.cfg.rms_eps,
+            hc.cfg.eps,
+            hc.norm.variance_epsilon,
+            hc.cfg.sinkhorn_iters,
+        )
+        opened = HcState(state.residual, state.pre, HcNormed(normalized), stats)
+        state.release()
+        return opened
     # The first layer has no pre: identity pre takes stream 0, as `_combine` does.
     _, normalized, stats = _run_flydsl_mega_mhc(
         hc=hc, residual=state.residual, pre=state.pre
@@ -929,6 +957,35 @@ def _post_fusion(
     ):
         if _is_hip:
             return _hip_flydsl_mega_mhc(y, residual, pre, post_mix, comb, next.hc)
+        if get_platform().is_sm120:
+            from sglang.kernels.ops.layernorm.mhc_mega_sm120 import mhc_mega_sm120
+
+            next_hc = next.hc
+            quant = next.accepts_mxfp8 and fused_mxfp8_rows(y.shape[0])
+            updated, normalized, stats, y_fp8, y_sf = mhc_mega_sm120(
+                y,
+                residual,
+                pre,
+                post_mix,
+                comb,
+                next_hc.fn,
+                next_hc.scale,
+                next_hc.base,
+                next_hc.norm.weight,
+                next_hc.cfg.rms_eps,
+                next_hc.cfg.eps,
+                next_hc.norm.variance_epsilon,
+                next_hc.cfg.sinkhorn_iters,
+                quant=quant,
+            )
+            if quant:
+                return HcState(
+                    updated,
+                    pre,
+                    HcQuantized(normalized, Mxfp8SwizzledInput(y_fp8, y_sf)),
+                    stats,
+                )
+            return HcState(updated, pre, HcNormed(normalized), stats)
         next_hc = next.hc
         y_fp8 = y_sf = moe_input = None
         if next.accepts_mxfp8_deepgemm and fused_mxfp8_rows(y.shape[0]):
@@ -995,10 +1052,9 @@ def _post_fusion(
         and next.norm_fusable
         and cfg.pre_from_prev
         and get_platform().is_blackwell
-        and 4096 <= y.shape[0] <= 65536
+        and DECODE_POST_COMBINE_MAX_ROWS < y.shape[0] <= 65536
         and cfg.hidden == 5120
         and cfg.mult == 4
-        and get_parallel().attn_dp_size == 1
         and not cfg.cp_prefill
     ):
         from sglang.kernels.ops.layernorm.mhc_post_combine_norm_prefill import (

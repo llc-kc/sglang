@@ -78,6 +78,11 @@ _register_op(
     KernelBackend.JIT,
     capabilities=CUDA_SM100_PLUS,
 )
+_register_op(
+    "layernorm.mhc_mega_sm120",
+    KernelBackend.JIT,
+    capabilities=CUDA_SM12X,
+)
 
 # Muse Spark and Beam fused norms. The per-layer ops are inventoried through
 # their class methods; the NVFP4 quant op through its module-level instance.
