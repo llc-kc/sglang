@@ -677,5 +677,50 @@ class TestFoldMlpSync(CustomTestCase):
         self.assertEqual(fb.global_num_tokens_for_logprob_cpu, [2])
 
 
+class TestFoldedReplayUnderPrefillCP(CustomTestCase):
+    def test_cp_window_layout_isolates_padding_and_slices_queries(self):
+        """Under prefill CP=4, live folded rows stay contiguous in the global
+        RequestWindow layout while CP padding rows get commit_mask=False; each
+        CP rank slices its interleaved queries while keeping workspace size."""
+        fx = _Fixture()
+        live = fx.folded.num_rows  # 282 (not divisible by 4)
+        cp_size = 4
+        padded = ((live + cp_size - 1) // cp_size) * cp_size  # 284
+
+        reqs = torch.repeat_interleave(
+            fx.folded.batch.req_pool_indices,
+            torch.tensor(fx.folded.batch.extend_lens),
+        )
+        pos = fx.folded_positions()
+        layout = window_layout(
+            reqs,
+            pos,
+            zero_row=_ZERO_ROW,
+            capacity=2 * SWA_WINDOW,
+            floor=fx.folded.row_floor,
+            num_groups=len(REQS),
+            padded_rows=padded,
+        )
+        # Global layout has padded rows for CP reindex, but CP padding rows
+        # never commit into the request ring and carry empty SWA windows.
+        self.assertEqual(layout.pos.numel(), padded)
+        self.assertFalse(layout.commit_mask[live:].any().item())
+        self.assertTrue((layout.lengths[live:] == 0).all().item())
+        self.assertTrue((layout.indices[live:] == -1).all().item())
+        # Global write target for cp_materialize_global_token_order keeps only live rows.
+        self.assertEqual(layout.write_loc[:live].numel(), live)
+
+        # Each CP rank gets its interleaved query rows while preserving workspace size.
+        local_len = padded // cp_size
+        for cp_rank in range(cp_size):
+            sl = slice(cp_rank, None, cp_size)
+            rank_layout = layout.slice_rows(sl).leading_rows(local_len)
+            self.assertEqual(rank_layout.size, layout.size)
+            self.assertEqual(rank_layout.pos.numel(), local_len)
+            torch.testing.assert_close(rank_layout.pos, layout.pos[sl])
+            torch.testing.assert_close(rank_layout.indices, layout.indices[sl])
+            torch.testing.assert_close(rank_layout.lengths, layout.lengths[sl])
+
+
 if __name__ == "__main__":
     unittest.main()

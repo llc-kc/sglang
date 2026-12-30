@@ -58,6 +58,19 @@ class WindowLayout(msgspec.Struct, frozen=True):
             commit_mask=self.commit_mask[:num_rows],
         )
 
+    def slice_rows(self, idx) -> "WindowLayout":
+        """Slice per-query fields (e.g. for a CP rank's interleaved queries)
+        while keeping the global workspace size and history metadata intact."""
+        return msgspec.structs.replace(
+            self,
+            req=self.req[idx].contiguous(),
+            pos=self.pos[idx].contiguous(),
+            write_loc=self.write_loc[idx].contiguous(),
+            indices=self.indices[idx].contiguous(),
+            lengths=self.lengths[idx].contiguous(),
+            commit_mask=self.commit_mask[idx].contiguous(),
+        )
+
     def copy_(self, other: "WindowLayout") -> None:
         # Captured copy kernels read these tensors by address, so a graph replay
         # must refresh their contents in place, not rebind the object.
@@ -353,7 +366,7 @@ def request_window_workspace_rows(
 ) -> int:
     from sglang.srt.layers.dp_attention import get_cuda_graph_max_batch_size
     from sglang.srt.model_executor.cuda_graph_config import Backend
-    from sglang.srt.runtime_context import get_exec, get_schedule
+    from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
 
     graph_config = get_exec().graph.cuda_graph_config
     prefill = graph_config.prefill if graph_config is not None else None
@@ -362,8 +375,9 @@ def request_window_workspace_rows(
         if prefill is not None and prefill.backend == Backend.BREAKABLE and prefill.bs
         else 0
     )
+    cp_pad = max(0, get_parallel().attn_cp_size - 1)
     return (num_slots + 1) * window + max(
-        get_schedule().chunked_prefill_size or 0,
+        (get_schedule().chunked_prefill_size or 0) + cp_pad,
         graph_rows,
         (num_slots + 1) * (1 + draft_tokens),
     )

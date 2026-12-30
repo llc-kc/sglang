@@ -4,7 +4,9 @@ import unittest
 from types import SimpleNamespace
 
 from sglang.srt.arg_groups.deepseek_v4_hook import (
+    validate_deepseek_v4_cp,
     validate_deepseek_v41_encoder_only_prefill,
+    validate_deepseek_v41_features,
 )
 from sglang.srt.arg_groups.overrides import resolving_view
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -39,11 +41,14 @@ class TestDsv41EncoderOnlyPrefillArgs(CustomTestCase):
     def make_args(self, role, config=None, **fields):
         fields.setdefault("enable_decoder_swa_bounded_replay", role == "decode")
         fields.setdefault("disaggregation_transfer_backend", "mooncake")
+        fields.setdefault(
+            "cuda_graph_config",
+            CudaGraphConfig(prefill=PhaseConfig(backend="disabled")),
+        )
         args = ServerArgs(
             model_path="dummy",
             dsv41_encoder_only_prefill=True,
             disaggregation_mode=role,
-            cuda_graph_config=CudaGraphConfig(prefill=PhaseConfig(backend="disabled")),
             **fields,
         )
         # Checkpoint metadata without loading weights or downloading a model.
@@ -64,6 +69,15 @@ class TestDsv41EncoderOnlyPrefillArgs(CustomTestCase):
         self.assertTrue(resolving_view(args).enable_decoder_swa_bounded_replay)
         validate_deepseek_v41_encoder_only_prefill(
             self.make_args("prefill", attn_dp_size=2, tp_size=2)
+        )
+        validate_deepseek_v41_encoder_only_prefill(
+            self.make_args(
+                "prefill",
+                tp_size=4,
+                enable_prefill_cp=True,
+                cp_strategy="interleave",
+                attn_cp_size=4,
+            )
         )
         # Decode drafts from its own tail extend.
         validate_deepseek_v41_encoder_only_prefill(
@@ -104,6 +118,18 @@ class TestDsv41EncoderOnlyPrefillArgs(CustomTestCase):
             ("prefill", {"speculative_algorithm": "DSPARK"}, "speculative"),
             ("decode", {"disaggregation_decode_enable_radix_cache": True}, "radix"),
             ("prefill", {"disaggregation_transfer_backend": "nixl"}, "Mooncake"),
+            (
+                "decode",
+                {"enable_prefill_cp": True, "cp_strategy": "interleave"},
+                "context parallelism on decode",
+            ),
+            ("decode", {"attn_cp_size": 2}, "context parallelism on decode"),
+            ("prefill", {"dcp_size": 2}, "decode context parallelism"),
+            (
+                "prefill",
+                {"attn_cp_size": 4},
+                "prefill context parallelism without --enable-prefill-cp",
+            ),
         ):
             with self.subTest(role=role, **fields):
                 with self.assertRaisesRegex(ValueError, message):
@@ -124,6 +150,55 @@ class TestDsv41EncoderOnlyPrefillArgs(CustomTestCase):
                     validate_deepseek_v41_encoder_only_prefill(
                         self.make_args("prefill", config)
                     )
+
+    def test_prefill_cp_with_flashinfer_megamoe_and_encoder_swa_replay(self):
+        args = self.make_args(
+            "prefill",
+            tp_size=4,
+            ep_size=4,
+            enable_prefill_cp=True,
+            cp_strategy="interleave",
+            moe_a2a_backend="flashinfer_megamoe",
+            enable_encoder_swa_bounded_replay=True,
+        )
+        validate_deepseek_v41_features(args)
+        validate_deepseek_v4_cp(args)
+        validate_deepseek_v41_encoder_only_prefill(args)
+        self.assertEqual(resolving_view(args).attn_cp_size, 4)
+
+        for fields, message in (
+            (
+                {
+                    "enable_encoder_swa_bounded_replay": True,
+                    "enable_prefill_cp": True,
+                    "cp_strategy": "interleave",
+                    "dcp_size": 2,
+                },
+                "decode context parallelism",
+            ),
+            (
+                {
+                    "enable_encoder_swa_bounded_replay": True,
+                    "attn_cp_size": 4,
+                },
+                "without --enable-prefill-cp",
+            ),
+            (
+                {
+                    "enable_encoder_swa_bounded_replay": True,
+                    "enable_prefill_cp": True,
+                    "cp_strategy": "interleave",
+                    "cuda_graph_config": CudaGraphConfig(
+                        prefill=PhaseConfig(backend="breakable")
+                    ),
+                },
+                "prefill CP with the prefill CUDA graph",
+            ),
+        ):
+            with self.subTest(**fields):
+                bad = self.make_args("prefill", **fields)
+                with self.assertRaisesRegex(ValueError, message):
+                    validate_deepseek_v41_features(bad)
 
 
 if __name__ == "__main__":

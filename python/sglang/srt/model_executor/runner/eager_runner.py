@@ -405,6 +405,10 @@ class EagerRunner(BaseRunner):
                 forward_batch,
                 **model_kwargs,
             )
+        if hidden_states is None:
+            # DeepSeek-V4.1 encoder-only prefill stops at the last KV source and
+            # produces no hidden states or logits to gather.
+            return None
         if not model.pp_group.is_last_rank:
             # A middle stage may return a PP proxy rather than a tuple.
             return hidden_states

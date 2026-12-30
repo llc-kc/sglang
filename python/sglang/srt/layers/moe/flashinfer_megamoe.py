@@ -136,17 +136,25 @@ class FlashInferMegaMoeQuantInfo(MoeQuantInfo):
 def _forward_megamoe_bucketed(mega: Any, tensors: Any) -> torch.Tensor:
     # The row bucket must match on every EP rank; the DP token counts are global,
     # so no per-call routing exchange (host sync) is needed and graphs can capture it.
-    from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
+    from sglang.srt.runtime_context import get_parallel
 
-    counts = get_dp_global_num_tokens()
-    if counts is None:
-        raise RuntimeError(
-            "FlashInfer SM120 MegaMOE requires the DP-attention token counts "
-            "of the current step."
-        )
+    if get_parallel().attn_cp_size == get_parallel().tp_size > 1:
+        # Under CP=TP (attn_dp_size=1), every CP rank receives the same padded
+        # local token count.
+        tokens_per_rank = int(tensors.num_tokens)
+    else:
+        from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
+
+        counts = get_dp_global_num_tokens()
+        if counts is None:
+            raise RuntimeError(
+                "FlashInfer SM120 MegaMOE requires the DP-attention token counts "
+                "of the current step."
+            )
+        tokens_per_rank = max(counts, default=0)
     # The cake kernel takes int64 expert ids; -1 marks a padded row.
     tensors.topk_ids = tensors.topk_ids.to(torch.int64)
-    mega.stage_inputs(tensors, compile_tokens_per_rank=max(counts, default=0))
+    mega.stage_inputs(tensors, compile_tokens_per_rank=tokens_per_rank)
     return mega.compute_staged(output=None)
 
 

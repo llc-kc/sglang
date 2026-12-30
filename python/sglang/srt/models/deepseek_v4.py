@@ -5586,6 +5586,8 @@ class DeepseekV4ForCausalLM(
 
     def postprocess_cp_output(self, hidden_states, forward_batch):
         """Gather the model's output layout before logits and DSpark KV injection."""
+        if hidden_states is None:
+            return None
         tail = self._get_dspark_prefill_tail(forward_batch)
         full_cp_metadata = forward_batch.attn_cp_metadata
         if tail is not None:

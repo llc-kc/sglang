@@ -182,6 +182,10 @@ class MegaMoeTunedForward:
     def _common_tokens(self, tensors) -> int:
         if self.bootstrap.world_size == 1:
             return tensors.num_tokens
+        from sglang.srt.runtime_context import get_parallel
+
+        if get_parallel().attn_cp_size == get_parallel().tp_size > 1:
+            return int(tensors.num_tokens)
         from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
 
         counts = get_dp_global_num_tokens()

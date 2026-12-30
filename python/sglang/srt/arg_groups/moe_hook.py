@@ -494,8 +494,12 @@ def handle_a2a_moe(server_args: Any):
                 raise ValueError(
                     "FlashInfer MegaMOE NVFP4 W4A16 requires --dtype bfloat16."
                 )
-        assert attn_dp_enabled_of(cfg) and cfg.attn_dp_size == cfg.tp_size, (
-            "FlashInfer MegaMOE is only supported with --attn-dp-size equal to --tp-size"
+        assert (
+            (attn_dp_enabled_of(cfg) and cfg.attn_dp_size == cfg.tp_size)
+            or cfg.attn_cp_size == cfg.tp_size
+        ), (
+            "FlashInfer MegaMOE is only supported with --attn-dp-size or "
+            "--attn-cp-size equal to --tp-size"
         )
         if resolved_view(server_args).moe_runner_backend == "auto":
             declare_resolution(

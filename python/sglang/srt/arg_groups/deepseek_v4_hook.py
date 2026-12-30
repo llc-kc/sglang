@@ -286,7 +286,14 @@ def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
         assert cfg.tp_size <= 8, (
             "Context parallel only supports single machine (tp_size <= 8). Cross-machine CP has precision issues."
         )
-    supported_a2a_backends = ("none", "deepep", "megamoe", "mori", "ascend_ops")
+    supported_a2a_backends = (
+        "none",
+        "deepep",
+        "megamoe",
+        "flashinfer_megamoe",
+        "mori",
+        "ascend_ops",
+    )
     if cfg.moe_a2a_backend not in supported_a2a_backends:
         raise ValueError(
             f"DeepSeekV4 CP supports moe_a2a_backend in {supported_a2a_backends}, "
@@ -381,8 +388,18 @@ def validate_deepseek_v41_encoder_only_prefill(server_args: ServerArgs) -> None:
         ),
         ("pipeline parallelism", cfg.pp_size != 1),
         (
-            "context parallelism",
-            cfg.enable_prefill_cp or cfg.attn_cp_size != 1 or cfg.dcp_size != 1,
+            "decode context parallelism",
+            cfg.dcp_size != 1,
+        ),
+        (
+            "context parallelism on decode",
+            is_decode and (cfg.enable_prefill_cp or cfg.attn_cp_size != 1),
+        ),
+        (
+            "prefill context parallelism without --enable-prefill-cp (interleave)",
+            not is_decode
+            and (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)
+            and not (cfg.enable_prefill_cp and cfg.cp_strategy == "interleave"),
         ),
         (
             "prefill CUDA graphs on prefill",
@@ -473,7 +490,25 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
                 and get_platform().is_hip,
             ),
-            ("context parallelism", cfg.attn_cp_size > 1),
+            (
+                "decode context parallelism",
+                cfg.dcp_size != 1,
+            ),
+            (
+                "context parallelism on ROCm",
+                get_platform().is_hip
+                and (cfg.enable_prefill_cp or cfg.attn_cp_size > 1),
+            ),
+            (
+                "context parallelism without --enable-prefill-cp (interleave)",
+                (cfg.enable_prefill_cp or cfg.attn_cp_size > 1)
+                and not (cfg.enable_prefill_cp and cfg.cp_strategy == "interleave"),
+            ),
+            (
+                "prefill CP with the prefill CUDA graph",
+                (cfg.enable_prefill_cp or cfg.attn_cp_size > 1)
+                and cfg.cuda_graph_config.prefill.backend != Backend.DISABLED,
+            ),
             # ROCm replays hits in a forward of their own, which only the hitting
             # attention-DP ranks would enter; CUDA folds them into the extend.
             ("DP attention on ROCm", get_platform().is_hip and attn_dp_enabled_of(cfg)),

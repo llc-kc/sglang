@@ -1776,7 +1776,9 @@ class DeepseekV4AttnBackend(
                 if graph_window
                 else len(extend_seq_lens_cpu)
             ),
-            request_window_live_rows=num_tokens if graph_window else None,
+            request_window_live_rows=(
+                num_tokens if (graph_window or cp_active) else None
+            ),
         )
         if cp_active:
             core_attn_metadata.apply_cp_reindex(
@@ -3194,7 +3196,14 @@ class DeepseekV4AttnBackend(
         request_layout = core_attn_metadata.request_window_layout
         assert tail is None or request_layout is not None
         if request_layout is not None:
-            request_layout = request_layout.leading_rows(num_qo_tokens)
+            if cp_active:
+                cp_rank = get_parallel().attn_cp_rank
+                cp_size = get_parallel().attn_cp_size
+                request_layout = request_layout.slice_rows(
+                    slice(cp_rank, None, cp_size)
+                ).leading_rows(num_qo_tokens)
+            else:
+                request_layout = request_layout.leading_rows(num_qo_tokens)
         seq_lens_cpu_list = seq_lens_cpu.tolist()
         total_swa = sum(
             min(int(seq_len), int(extend_len) + SWA_WINDOW - 1)
@@ -3211,7 +3220,6 @@ class DeepseekV4AttnBackend(
         # padding rows are never combined
         query_pos = core_attn_metadata.seq_lens_casual[:num_qo_tokens] - 1
         if request_layout is not None:
-            assert not is_cp_active(forward_batch)
             query_pos = request_layout.pos.to(torch.int32)
         if query_pos.shape[0] < num_qo_tokens:
             query_pos = _pad_tensor_to_size(query_pos, num_qo_tokens, value=0)
@@ -4486,8 +4494,11 @@ class DeepseekV4AttnBackend(
             ).to(torch.int32)
         metadata = self.forward_metadata
         if window is not None:
-            layout = metadata.core_attn_metadata.request_window_layout
+            core = metadata.core_attn_metadata
+            layout = core.request_window_layout
             window.activate(layout)
+            if core.swa_out_cache_loc is not None:
+                return core.swa_out_cache_loc
             return layout.write_loc
         if isinstance(metadata, DSV4Metadata) and metadata.late_layer_tail is not None:
             # The tail's q rows are a subset of the extend, so the full
@@ -5255,7 +5266,11 @@ class DeepseekV4AttnBackend(
             )
             swa_page_indices = _pad_last_dim(request_layout.indices)
             swa_topk_lengths = request_layout.lengths
-            swa_out_cache_loc = request_layout.write_loc
+            swa_out_cache_loc = (
+                request_layout.write_loc
+                if num_tokens is None
+                else request_layout.write_loc[:num_tokens]
+            )
         elif dspark_block_size is not None:
             assert (
                 self.is_dspark_draft

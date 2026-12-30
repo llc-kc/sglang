@@ -173,11 +173,12 @@ class MoeRowTransport(ComputeTransport):
                 assert (
                     moe_a2a_backend.is_deepep()
                     or moe_a2a_backend.is_megamoe()
+                    or moe_a2a_backend.is_flashinfer_megamoe()
                     or moe_a2a_backend.is_mori()
                     or moe_a2a_backend.is_ascend_ops()
                 ), (
                     "CP requires moe_a2a_backend in "
-                    "('deepep', 'megamoe', 'mori', 'ascend_ops'), "
+                    "('deepep', 'megamoe', 'flashinfer_megamoe', 'mori', 'ascend_ops'), "
                     f"got {moe_a2a_backend.value!r}."
                 )
         elif _use_tp_moe_gather:
