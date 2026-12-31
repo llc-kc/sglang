@@ -3786,11 +3786,82 @@ class DeepseekV4AttnBackend(
             req_global = token_req_indices(forward_batch, num_tokens=total)
             pos_global = forward_batch.positions[:total].to(torch.int64)
         num_local = sum(q_lens_cpu)
-        if run_compressor and layer.compressor is not None:
-            x_global = cp_materialize_global_token_order(
-                x.contiguous(), forward_batch, torch.cuda.current_stream()
-            )[:total]
-            self._low_ratio_compress_torch(layer, x_global, req_global, pos_global)
+        if run_compressor and layer.compressor is not None and total > 0:
+            compressor = layer.compressor
+            stream = torch.cuda.current_stream()
+            if compressor.compress_ratio == 1:
+                # Project locally [T_local, 5120] -> [T_local, 512] bf16 (4x fewer
+                # GEMM FLOPs and 10x smaller AllGather than gathering hidden_states).
+                kv_local = compressor.wkv(x)
+                kv_global = cp_materialize_global_token_order(
+                    kv_local.contiguous(), forward_batch, stream
+                )[:total]
+                if compressor.use_fused_compress:
+                    self._low_ratio_compress_fused(
+                        layer, None, req_global, pos_global, projected=kv_global
+                    )
+                else:
+                    self._low_ratio_compress_torch(
+                        layer,
+                        None,
+                        req_global,
+                        pos_global,
+                        projected=(kv_global, None),
+                    )
+            elif compressor.use_fused_compress and compressor.compress_ratio == 2:
+                # Project locally [T_local, 5120] -> [T_local, 1024] fp32 (4x fewer
+                # GEMM FLOPs), AllGather in bf16 (5x smaller than 5120-d bf16),
+                # then run fused c2_prefill_norm_rope_store + index_k_norm_rope_pack_store.
+                proj_local = compressor.project_fused(x)
+                proj_global = (
+                    cp_materialize_global_token_order(
+                        proj_local.to(torch.bfloat16).contiguous(),
+                        forward_batch,
+                        stream,
+                    )[:total].float()
+                )
+                if tail is not None:
+                    seq_lens = tail.extend_seq_lens.to(torch.int32)
+                    start_loc = (
+                        torch.cumsum(seq_lens, dim=0, dtype=torch.int32) - seq_lens
+                    )
+                elif forward_batch.extend_start_loc is not None:
+                    start_loc = forward_batch.extend_start_loc.to(torch.int32)
+                    seq_lens = forward_batch.extend_seq_lens[
+                        : start_loc.shape[0]
+                    ].to(torch.int32)
+                else:
+                    seq_lens = forward_batch.extend_seq_lens.to(torch.int32)
+                    start_loc = (
+                        torch.cumsum(seq_lens, dim=0, dtype=torch.int32) - seq_lens
+                    )
+                self._low_ratio_compress_fused(
+                    layer,
+                    None,
+                    req_global,
+                    pos_global,
+                    extend_offsets=(start_loc, seq_lens),
+                    projected=proj_global,
+                )
+            else:
+                kv_local, score_local = compressor.project(x)
+                kv_global = cp_materialize_global_token_order(
+                    kv_local.contiguous(), forward_batch, stream
+                )[:total]
+                score_global = (
+                    cp_materialize_global_token_order(
+                        score_local.contiguous(), forward_batch, stream
+                    )[:total]
+                    if score_local is not None
+                    else None
+                )
+                self._low_ratio_compress_torch(
+                    layer,
+                    None,
+                    req_global,
+                    pos_global,
+                    projected=(kv_global, score_global),
+                )
         if run_indexer and layer.indexer is not None:
             # A rank's local rows are not the batch's, so no req_rows to pass.
             self._low_ratio_index_topk(

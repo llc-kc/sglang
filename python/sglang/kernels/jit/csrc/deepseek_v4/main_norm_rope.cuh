@@ -700,6 +700,316 @@ struct FusedKNormRopeFlashMLAKernel {
 };
 
 // ============================================================================
+// CP-local V4.1 FP8 pack (RMSNorm + RoPE + 528B packed output) and
+// CP-gathered V4.1 FP8 scatter directly into FlashMLA paged cache.
+// ============================================================================
+
+struct FusedKNormRopePackV41Fp8Params {
+  const void* __restrict__ kv;         // (B_in, 512) DType
+  const void* __restrict__ kv_weight;  // (512,) DType
+  const float* __restrict__ freqs_cis; // (max_pos, 64) fp32
+  const void* __restrict__ positions;  // (B_in,) PosT
+  uint8_t* __restrict__ packed_out;    // (B_pad, 528) uint8
+  int64_t kv_stride_batch;
+  uint32_t valid_tokens;
+  uint32_t padded_tokens;
+  float eps;
+};
+
+template <typename DType, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kUsePDL>
+__global__ __launch_bounds__(kFusedKV41WarpsPerCTA* device::kWarpThreads) void fused_k_norm_rope_pack_v41_fp8(
+    const __grid_constant__ FusedKNormRopePackV41Fp8Params params) {
+  using namespace device;
+
+  constexpr uint32_t kPerLane = kHeadDim / kWarpThreads;
+  constexpr uint32_t kPairs = kPerLane / 2;
+  constexpr uint32_t kRopeLane = (kHeadDim - kRopeDim) / kPerLane;
+  constexpr int64_t kPackedRowBytes = deepseek_v4::KVLayoutTraits<deepseek_v4::KVLayout::V41>::kBytesPerToken;
+  constexpr int64_t kDataBytes = deepseek_v4::KVLayoutTraits<deepseek_v4::KVLayout::V41>::kDataBytes;
+  static_assert(kHeadDim == 512 && kRopeDim == 64 && kPackedRowBytes == 528 && kDataBytes == 512);
+  using Packed = packed_t<DType>;
+  using Half = AlignedVector<DType, kPerLane / 2>;
+  using Freq = AlignedVector<float, 4>;
+
+  const auto lane_id = get_lane_id();
+  const auto work_id = blockIdx.x * kFusedKV41WarpsPerCTA + threadIdx.x / kWarpThreads;
+  if (work_id >= params.padded_tokens) return;
+
+  uint8_t* out_row = params.packed_out + static_cast<int64_t>(work_id) * kPackedRowBytes;
+  if (work_id >= params.valid_tokens) {
+    AlignedVector<uint8_t, 16> zero;
+    zero.fill(0);
+    zero.store(out_row, lane_id);
+    if (lane_id == 0) zero.store(out_row + kDataBytes, 0);
+    return;
+  }
+
+  const auto input_ptr = static_cast<const DType*>(params.kv) + work_id * params.kv_stride_batch;
+  const auto position = static_cast<int32_t>(static_cast<const PosT*>(params.positions)[work_id]);
+
+  PDLWaitPrimary<kUsePDL>();
+
+  Half input_vec[2], weight_vec[2];
+  Freq freq[kPerLane / 4];
+#pragma unroll
+  for (uint32_t h = 0; h < 2; ++h) {
+    input_vec[h].load(input_ptr, 2 * lane_id + h);
+    weight_vec[h].load(params.kv_weight, 2 * lane_id + h);
+  }
+  if (lane_id >= kRopeLane) {
+    const auto freqs_cis = params.freqs_cis + position * kRopeDim + (lane_id - kRopeLane) * kPerLane;
+#pragma unroll
+    for (uint32_t f = 0; f < kPerLane / 4; ++f)
+      freq[f].load(freqs_cis, f);
+  }
+
+  float x[kPerLane], sums[kPairs];
+#pragma unroll
+  for (uint32_t i = 0; i < kPerLane; ++i)
+    x[i] = cast<float>(input_vec[i / (kPerLane / 2)][i % (kPerLane / 2)]);
+#pragma unroll
+  for (uint32_t p = 0; p < kPairs; ++p) {
+    float sum_of_squares = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const auto v = x[2 * p + i];
+      sum_of_squares = fmaf(v, v, sum_of_squares);
+    }
+    sums[p] = sum_of_squares;
+  }
+#pragma unroll
+  for (uint32_t mask = 2; mask >= 1; mask >>= 1) {
+#pragma unroll
+    for (uint32_t p = 0; p < kPairs; ++p)
+      sums[p] += shfl_xor_in_warp(sums[p], mask);
+  }
+#pragma unroll
+  for (uint32_t half = kPairs / 2; half >= 1; half >>= 1) {
+#pragma unroll
+    for (uint32_t p = 0; p < half; ++p)
+      sums[p] += sums[p + half];
+  }
+  float sum_of_squares = sums[0];
+#pragma unroll
+  for (uint32_t mask = 16; mask >= 4; mask >>= 1)
+    sum_of_squares += shfl_xor_in_warp(sum_of_squares, mask);
+  const auto norm_factor = math::rsqrt(sum_of_squares / kHeadDim + params.eps);
+
+  float v[kPerLane];
+#pragma unroll
+  for (uint32_t p = 0; p < kPairs; ++p) {
+    float data[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const auto w = cast<float>(weight_vec[(2 * p + i) / (kPerLane / 2)][(2 * p + i) % (kPerLane / 2)]);
+      data[i] = x[2 * p + i] * norm_factor * w;
+    }
+    auto rounded = cast<fp32x2_t>(cast<Packed>(fp32x2_t{data[0], data[1]}));
+    if (lane_id >= kRopeLane) {
+      const auto x_real = rounded.x;
+      const auto x_imag = rounded.y;
+      const auto freq_real = freq[p / 2][2 * (p % 2)];
+      const auto freq_imag = freq[p / 2][2 * (p % 2) + 1];
+      rounded = cast<fp32x2_t>(cast<Packed>(v41_rope_pair(x_real, x_imag, freq_real, freq_imag)));
+    }
+    v[2 * p] = rounded.x;
+    v[2 * p + 1] = rounded.y;
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+  deepseek_v4::v41::store_row_fp8(out_row, out_row + kDataBytes, lane_id, v);
+}
+
+template <typename DType, int64_t kHeadDim, int64_t kRopeDim, bool kUsePDL>
+struct FusedKNormRopePackV41Fp8Kernel {
+  static_assert(kHeadDim == 512 && kRopeDim == 64, "V4.1 FP8 pack requires (512, 64)");
+  static constexpr int64_t kPackedRowBytes = 528;
+
+  template <typename PosT>
+  static constexpr auto kernel = fused_k_norm_rope_pack_v41_fp8<DType, kHeadDim, kRopeDim, PosT, kUsePDL>;
+
+  static void forward(
+      const tvm::ffi::TensorView kv,
+      const tvm::ffi::TensorView kv_weight,
+      const tvm::ffi::TensorView freqs_cis,
+      const tvm::ffi::TensorView positions,
+      const tvm::ffi::TensorView packed_out,
+      int64_t valid_tokens,
+      float eps) {
+    using namespace host;
+
+    auto B_in = SymbolicSize{"batch_in"};
+    auto B_pad = SymbolicSize{"batch_pad"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+
+    TensorMatcher({B_in, kHeadDim})  //
+        .with_strides({-1, 1})
+        .with_dtype<DType>()
+        .with_device(device_)
+        .ensure_alignment(16)
+        .verify(kv);
+    TensorMatcher({kHeadDim})  //
+        .with_dtype<DType>()
+        .with_device(device_)
+        .ensure_alignment(16)
+        .verify(kv_weight);
+    TensorMatcher({-1, kRopeDim})  //
+        .with_dtype<float>()
+        .with_device(device_)
+        .verify(freqs_cis);
+    auto pos_dtype = SymbolicDType{};
+    TensorMatcher({B_in})  //
+        .with_dtype<int32_t, int64_t>(pos_dtype)
+        .with_device(device_)
+        .verify(positions);
+    TensorMatcher({B_pad, kPackedRowBytes})  //
+        .with_dtype<uint8_t>()
+        .with_device(device_)
+        .ensure_alignment(16)
+        .verify(packed_out);
+
+    const auto padded_tokens = static_cast<uint32_t>(B_pad.unwrap());
+    const auto in_tokens = static_cast<uint32_t>(B_in.unwrap());
+    CHECK_HOST(valid_tokens >= 0 && valid_tokens <= in_tokens && valid_tokens <= padded_tokens)
+        << "valid_tokens=" << valid_tokens << " out of bounds for in=" << in_tokens << " pad=" << padded_tokens;
+    if (padded_tokens == 0) return;
+
+    const auto params = FusedKNormRopePackV41Fp8Params{
+        .kv = kv.data_ptr(),
+        .kv_weight = kv_weight.data_ptr(),
+        .freqs_cis = static_cast<const float*>(freqs_cis.data_ptr()),
+        .positions = positions.data_ptr(),
+        .packed_out = static_cast<uint8_t*>(packed_out.data_ptr()),
+        .kv_stride_batch = kv.stride(0),
+        .valid_tokens = static_cast<uint32_t>(valid_tokens),
+        .padded_tokens = padded_tokens,
+        .eps = eps,
+    };
+    const auto k = pos_dtype.is_type<int32_t>() ? kernel<int32_t> : kernel<int64_t>;
+    LaunchKernel(
+        div_ceil(padded_tokens, kFusedKV41WarpsPerCTA), kFusedKV41WarpsPerCTA * device::kWarpThreads, device_.unwrap())
+        .enable_pdl(kUsePDL)(k, params);
+  }
+};
+
+struct ScatterCpV41Fp8Params {
+  const uint8_t* __restrict__ gathered;      // (cp_size * physical_rank_len, 528) uint8
+  const int32_t* __restrict__ out_loc;       // (total_tokens,) int32
+  const int64_t* __restrict__ gather_index;  // optional (total_tokens,) int64
+  uint8_t* __restrict__ kvcache;             // (npages, kPageBytes) uint8
+  uint32_t total_tokens;
+  uint32_t cp_size;
+  uint32_t physical_rank_len;
+};
+
+template <int32_t kPageBits, deepseek_v4::KVLayout kLayout, bool kUsePDL>
+__global__ __launch_bounds__(kFusedKV41WarpsPerCTA* device::kWarpThreads) void scatter_cp_v41_fp8_to_flashmla(
+    const __grid_constant__ ScatterCpV41Fp8Params params) {
+  using namespace device;
+  static_assert(deepseek_v4::kv_encoding(kLayout) == deepseek_v4::KVLayout::V41);
+  constexpr int64_t kPackedRowBytes = 528;
+  constexpr int64_t kDataBytes = 512;
+  using Paged = deepseek_v4::PagedKV<kLayout, kPageBits>;
+  using Vec16 = AlignedVector<uint8_t, 16>;
+
+  const auto lane_id = get_lane_id();
+  const auto token_id = blockIdx.x * kFusedKV41WarpsPerCTA + threadIdx.x / kWarpThreads;
+  if (token_id >= params.total_tokens) return;
+
+  PDLWaitPrimary<kUsePDL>();
+  const int32_t loc = params.out_loc[token_id];
+  if (loc < 0) return;
+
+  const int64_t src_row = params.gather_index != nullptr
+                              ? params.gather_index[token_id]
+                              : static_cast<int64_t>(token_id % params.cp_size) * params.physical_rank_len +
+                                    static_cast<int64_t>(token_id / params.cp_size);
+  const uint8_t* src = params.gathered + src_row * kPackedRowBytes;
+  const auto dst = Paged::row(params.kvcache, loc);
+
+  // 32 lanes x 16B = 512B coalesced data move; lane 0 moves the 16B UE8M0 scale row.
+  Vec16 data_vec;
+  data_vec.load(src, lane_id);
+  Vec16 scale_vec;
+  if (lane_id == 0) scale_vec.load(src + kDataBytes, 0);
+
+  PDLTriggerSecondary<kUsePDL>();
+  data_vec.store(dst.data, lane_id);
+  if (lane_id == 0) scale_vec.store(dst.scale, 0);
+}
+
+template <uint32_t kPageSize, deepseek_v4::KVLayout kLayout, bool kUsePDL>
+struct ScatterCpV41Fp8ToFlashMLAKernel {
+  static constexpr int32_t kLogPageSize = std::countr_zero(kPageSize);
+  static constexpr int64_t kPageBytes = deepseek_v4::kv_page_bytes<kLayout>(kPageSize);
+  static constexpr int64_t kPackedRowBytes = 528;
+  static_assert(std::has_single_bit(kPageSize), "kPageSize must be a power of 2");
+  static_assert(deepseek_v4::kv_encoding(kLayout) == deepseek_v4::KVLayout::V41);
+
+  static constexpr auto kernel = scatter_cp_v41_fp8_to_flashmla<kLogPageSize, kLayout, kUsePDL>;
+
+  static void forward(
+      const tvm::ffi::TensorView gathered,
+      const tvm::ffi::TensorView out_loc,
+      const tvm::ffi::TensorView kvcache,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> gather_index,
+      int64_t cp_size,
+      int64_t physical_rank_len) {
+    using namespace host;
+
+    auto T = SymbolicSize{"total_tokens"};
+    auto G = SymbolicSize{"gathered_rows"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+
+    TensorMatcher({G, kPackedRowBytes})  //
+        .with_dtype<uint8_t>()
+        .with_device(device_)
+        .ensure_alignment(16)
+        .verify(gathered);
+    TensorMatcher({T})  //
+        .with_dtype<int32_t>()
+        .with_device(device_)
+        .verify(out_loc);
+    TensorMatcher({-1, -1})  //
+        .with_strides({kPageBytes, 1})
+        .with_dtype<uint8_t>()
+        .with_device(device_)
+        .ensure_alignment(16)
+        .verify(kvcache);
+
+    const int64_t* gather_idx_ptr = nullptr;
+    if (gather_index.has_value()) {
+      const auto& gi = gather_index.value();
+      TensorMatcher({T})  //
+          .with_dtype<int64_t>()
+          .with_device(device_)
+          .verify(gi);
+      gather_idx_ptr = static_cast<const int64_t*>(gi.data_ptr());
+    }
+
+    const auto total_tokens = static_cast<uint32_t>(T.unwrap());
+    if (total_tokens == 0) return;
+    CHECK_HOST(cp_size > 0 && physical_rank_len > 0)
+        << "cp_size=" << cp_size << " physical_rank_len=" << physical_rank_len;
+
+    const auto params = ScatterCpV41Fp8Params{
+        .gathered = static_cast<const uint8_t*>(gathered.data_ptr()),
+        .out_loc = static_cast<const int32_t*>(out_loc.data_ptr()),
+        .gather_index = gather_idx_ptr,
+        .kvcache = static_cast<uint8_t*>(kvcache.data_ptr()),
+        .total_tokens = total_tokens,
+        .cp_size = static_cast<uint32_t>(cp_size),
+        .physical_rank_len = static_cast<uint32_t>(physical_rank_len),
+    };
+    LaunchKernel(
+        div_ceil(total_tokens, kFusedKV41WarpsPerCTA), kFusedKV41WarpsPerCTA * device::kWarpThreads, device_.unwrap())
+        .enable_pdl(kUsePDL)(kernel, params);
+  }
+};
+
+// ============================================================================
 // Indexer Q kernel: warp-per-(token, head) RoPE + Hadamard + fp8 act-quant.
 // ============================================================================
 

@@ -91,6 +91,41 @@ def _jit_main_k_norm_rope_flashmla_module(
 
 
 @cache_once
+def _jit_main_k_norm_rope_pack_v41_fp8_module(
+    dtype: torch.dtype,
+    head_dim: int,
+    rope_dim: int,
+):
+    """CP-local V4.1 K kernel: rmsnorm + RoPE + pack to [B_pad, 528] uint8."""
+    args = make_cpp_args(dtype, head_dim, rope_dim, is_arch_support_pdl())
+    return load_jit(
+        make_name("main_k_norm_rope_pack_v41_fp8"),
+        *args,
+        cuda_files=["deepseek_v4/main_norm_rope.cuh"],
+        cuda_wrappers=[
+            ("forward", f"FusedKNormRopePackV41Fp8Kernel<{args}>::forward"),
+        ],
+    )
+
+
+@cache_once
+def _jit_scatter_cp_v41_fp8_module(
+    page_size: int,
+    layout: KVLayout,
+):
+    """Scatter CP-gathered 528B V4.1 FP8 rows directly into FlashMLA paged cache."""
+    args = make_cpp_args(page_size, layout.cpp_name, is_arch_support_pdl())
+    return load_jit(
+        make_name("scatter_cp_v41_fp8"),
+        *args,
+        cuda_files=["deepseek_v4/main_norm_rope.cuh"],
+        cuda_wrappers=[
+            ("forward", f"ScatterCpV41Fp8ToFlashMLAKernel<{args}>::forward"),
+        ],
+    )
+
+
+@cache_once
 def _jit_main_k_norm_rope_q_flashmla_module(
     dtype: torch.dtype,
     head_dim: int,
@@ -330,3 +365,60 @@ def fused_k_norm_rope_flashmla(
             kv.dtype, head_dim, rope_dim, page_size, layout
         )
         module.forward(kv, kv_weight, freqs_real, positions, out_loc, kvcache, eps)
+
+
+def fused_k_norm_rope_pack_v41_fp8(
+    kv: torch.Tensor,
+    kv_weight: torch.Tensor,
+    eps: float,
+    freqs_cis: torch.Tensor,
+    positions: torch.Tensor,
+    *,
+    valid_tokens: int,
+    padded_tokens: int,
+) -> torch.Tensor:
+    """RMSNorm + RoPE ``kv`` locally and pack to ``[padded_tokens, 528]`` uint8
+    (512 E4M3 data + 16 UE8M0 scales per row) for CP FP8 AllGather."""
+    freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
+    head_dim = kv.shape[-1]
+    rope_dim = freqs_real.shape[-1]
+    packed_out = torch.empty(
+        (padded_tokens, 528), dtype=torch.uint8, device=kv.device
+    )
+    module = _jit_main_k_norm_rope_pack_v41_fp8_module(kv.dtype, head_dim, rope_dim)
+    module.forward(
+        kv,
+        kv_weight,
+        freqs_real,
+        positions.contiguous(),
+        packed_out,
+        int(valid_tokens),
+        float(eps),
+    )
+    return packed_out
+
+
+def scatter_cp_v41_fp8_to_flashmla(
+    gathered: torch.Tensor,
+    out_loc: torch.Tensor,
+    kvcache: torch.Tensor,
+    *,
+    page_size: int,
+    layout: Union[KVLayout, str],
+    cp_size: int,
+    physical_rank_len: int,
+    gather_index: Optional[torch.Tensor] = None,
+) -> None:
+    """Scatter CP-gathered ``[cp_size * physical_rank_len, 528]`` uint8 V4.1 FP8
+    rows directly into the paged FlashMLA cache without an intermediate
+    interleave copy."""
+    layout = KVLayout.parse(layout)
+    module = _jit_scatter_cp_v41_fp8_module(page_size, layout)
+    module.forward(
+        gathered,
+        out_loc,
+        kvcache,
+        gather_index,
+        int(cp_size),
+        int(physical_rank_len),
+    )

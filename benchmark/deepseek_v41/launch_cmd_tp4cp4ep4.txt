@@ -23,12 +23,15 @@ export SGLANG_OPT_DSV41_BF16_INDEX_LOGITS=1
 export SGLANG_FLASHINFER_MEGAMOE_MAX_TOKENS_PER_RANK=7168
 export SGLANG_FLASHINFER_MEGAMOE_SM120_TRANSPORT_TABLE=all_lsa
 export SGLANG_FLASHINFER_MEGAMOE_SM120_FUSE_SHARED_EXPERT=1
+export SGLANG_ENABLE_EMBED_REPLICATION=1
+export SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING=1
+export SGLANG_OPT_ENGRAM_EXTEND_HASH=1
 
 sglang serve \
     --model-path /data0/models/DeepSeek-V4.1-Flash-1214 \
     --trust-remote-code \
     --served-model-name DeepSeek-V4.1-Flash \
-    --engram-config '{"placement": "cpu"}' \
+    --engram-config '{"placement": "cpu", "replication": "per_node"}' \
     --default-chat-template-kwargs '{"thinking": true, "reasoning_effort": "high"}' \
     --host 0.0.0.0 \
     --tp 4 \

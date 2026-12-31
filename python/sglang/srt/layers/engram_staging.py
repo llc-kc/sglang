@@ -17,6 +17,7 @@ import numpy as np
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.cp.utils import InterleaveCPStrategy, get_cp_strategy
 from sglang.srt.layers.engram import (
     Engram,
     EngramEmbedding,
@@ -68,10 +69,13 @@ class EngramRowStager:
             key=lambda m: m.layer_hash_index,
         )
         embeds = [m.embed for m in engrams]
+        cp_size = get_parallel().attn_cp_size
         if (
             not embeds
-            # Prefill CP hashes the whole prompt and keeps this rank's rows.
-            or get_parallel().attn_cp_size > 1
+            or (
+                cp_size > 1
+                and not isinstance(get_cp_strategy(), InterleaveCPStrategy)
+            )
             or not all(e.shared_host_table_without_ats for e in embeds)
         ):
             return None
@@ -89,7 +93,26 @@ class EngramRowStager:
         windows = self._windows(batch)
         if windows is None:
             return None
-        ids, _ = self.hasher.hash_windows(*windows)
+        tokens, blocked = windows
+        parallel = get_parallel()
+        cp_size = parallel.attn_cp_size
+        pad_rows = 0
+        if (
+            cp_size > 1
+            and batch.forward_mode.is_context_parallel_extend()
+            and tokens.shape[0] >= cp_size
+        ):
+            total = tokens.shape[0]
+            cp_rank = parallel.attn_cp_rank
+            # Each row already holds its lookback window, so slice before
+            # hashing to do 1/cp_size of the CPU work per rank.
+            tokens = tokens[cp_rank::cp_size].contiguous()
+            blocked = blocked[cp_rank::cp_size].contiguous()
+            max_rank_len = (total + cp_size - 1) // cp_size
+            pad_rows = max_rank_len - tokens.shape[0]
+        ids, _ = self.hasher.hash_windows(tokens, blocked)
+        if pad_rows > 0:
+            ids = torch.cat([ids, ids.new_zeros(pad_rows, *ids.shape[1:])], dim=0)
         if debug:
             t1 = time.perf_counter()
             staged = self._stage_ids(ids)

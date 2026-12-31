@@ -375,8 +375,17 @@ class EagerRunner(BaseRunner):
             input_ids, input_embeds = prepare_language_model_inputs(
                 model, input_ids, forward_batch, input_embeds
             )
-            if input_embeds is None:
-                input_embeds = model.get_input_embeddings()(input_ids)
+            embed_layer = (
+                model.get_input_embeddings() if input_embeds is None else None
+            )
+            # Replicated embeddings (enable_tp=False) carry no TP collective, so
+            # defer lookup until after CP sharding to embed only local tokens.
+            defer_cp_embed = (
+                embed_layer is not None
+                and not getattr(embed_layer, "enable_tp", True)
+            )
+            if input_embeds is None and not defer_cp_embed:
+                input_embeds = embed_layer(input_ids)
             positions = forward_batch.positions
             model_kwargs = {}
             if (pp_proxy_tensors := kwargs.get("pp_proxy_tensors")) is not None:
@@ -388,6 +397,17 @@ class EagerRunner(BaseRunner):
             forward_batch,
             input_ids,
         ) as (sharded_input_embeds, sharded_positions, model_input_ids):
+            if sharded_input_embeds is None and input_embeds is None:
+                if model.pp_group.is_first_rank:
+                    sharded_input_embeds = model.get_input_embeddings()(
+                        model_input_ids
+                    )
+                    cp_meta = forward_batch.attn_cp_metadata
+                    local_len = cp_meta.per_rank_actual_token[
+                        get_parallel().attn_cp_rank
+                    ]
+                    if local_len < sharded_input_embeds.shape[0]:
+                        sharded_input_embeds[local_len:].zero_()
             model_kwargs["input_embeds"] = sharded_input_embeds
             # Wrappers whose decoder is not ``model.model`` name it explicitly;
             # exposing ``model`` would change how other runners resolve them.

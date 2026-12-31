@@ -84,13 +84,16 @@ from sglang.srt.layers.attention.graph_utils import (
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
 from sglang.srt.layers.cp.utils import (
+    InterleaveCPStrategy,
     cp_gather_after_forward,
     cp_gather_full_sequence_states,
     cp_materialize_global_token_order,
+    get_cp_strategy,
     is_cp_active,
 )
 from sglang.srt.layers.deep_gemm_wrapper.configurer import DEEPGEMM_SCALE_UE8M0
 from sglang.srt.layers.dp_attention import (
+    attn_cp_all_gather_into_tensor,
     attn_tp_all_reduce,
     dp_attn_tp_shard,
     dp_gather_replicate,
@@ -2666,26 +2669,87 @@ class MQALayer(MqaAttentionBase):
                     kv = qkv_a[..., self.q_lora_rank :]
                 else:
                     kv, _ = self.wkv(x_linear)
-                kv = cp_materialize_global_token_order(
-                    kv.contiguous(),
-                    forward_batch,
-                    torch.cuda.current_stream(),
-                )
-                tail = attn_backend.forward_metadata.late_layer_tail
-                global_positions = (
-                    tail.pos_global
-                    if tail is not None
-                    else forward_batch.positions[: kv.shape[0]]
-                )
-                get_token_to_kv_pool().set_swa_key_buffer_radix_fused_norm_rope(
-                    layer_id=self.layer_id,
-                    swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
-                    kv=kv,
-                    kv_weight=self.kv_norm.weight.data,
-                    eps=self.eps,
-                    freqs_cis=self.freqs_cis,
-                    positions=global_positions,
-                )
+                pool = get_token_to_kv_pool()
+                from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+
+                cp_meta = forward_batch.attn_cp_metadata
+                if (
+                    _is_cuda
+                    and not pool.uniform_fp8
+                    and pool.kv_layout in (KVLayout.V41, KVLayout.V41_NEW)
+                    and cp_meta is not None
+                    and isinstance(get_cp_strategy(), InterleaveCPStrategy)
+                ):
+                    from sglang.kernels.ops.attention.dsv4.norm_rope import (
+                        fused_k_norm_rope_pack_v41_fp8,
+                        scatter_cp_v41_fp8_to_flashmla,
+                    )
+
+                    parallel = get_parallel()
+                    cp_size = parallel.attn_cp_size
+                    cp_rank = parallel.attn_cp_rank
+                    total_tokens = int(cp_meta.total_seq_lens)
+                    physical_rank_len = max(cp_meta.per_rank_actual_token)
+                    logical_rank_lens = (
+                        cp_meta.per_rank_logical_token
+                        or cp_meta.per_rank_actual_token
+                    )
+                    local_logical_len = logical_rank_lens[cp_rank]
+                    if physical_rank_len > 0 and total_tokens > 0:
+                        # Local RMSNorm + RoPE + V4.1 FP8 pack (4x less compute,
+                        # 528B vs 1024B AllGather = 48.4% less NCCL traffic, and
+                        # direct scatter skips intermediate _interleave_rows copy).
+                        packed_local = fused_k_norm_rope_pack_v41_fp8(
+                            kv,
+                            self.kv_norm.weight.data,
+                            self.eps,
+                            self.freqs_cis,
+                            positions,
+                            valid_tokens=local_logical_len,
+                            padded_tokens=physical_rank_len,
+                        )
+                        with use_symmetric_memory(
+                            parallel.attn_cp_group,
+                            disabled=not is_allocation_symmetric(),
+                        ):
+                            gathered = packed_local.new_empty(
+                                (cp_size * physical_rank_len, 528)
+                            )
+                        attn_cp_all_gather_into_tensor(gathered, packed_local)
+                        swa_loc = attn_backend.get_swa_out_cache_loc(forward_batch)[
+                            :total_tokens
+                        ]
+                        scatter_cp_v41_fp8_to_flashmla(
+                            gathered,
+                            swa_loc,
+                            pool.get_swa_raw_buffer(self.layer_id),
+                            page_size=pool.swa_page_size,
+                            layout=pool.kv_layout,
+                            cp_size=cp_size,
+                            physical_rank_len=physical_rank_len,
+                            gather_index=cp_meta.gather_index,
+                        )
+                else:
+                    kv = cp_materialize_global_token_order(
+                        kv.contiguous(),
+                        forward_batch,
+                        torch.cuda.current_stream(),
+                    )
+                    tail = attn_backend.forward_metadata.late_layer_tail
+                    global_positions = (
+                        tail.pos_global
+                        if tail is not None
+                        else forward_batch.positions[: kv.shape[0]]
+                    )
+                    pool.set_swa_key_buffer_radix_fused_norm_rope(
+                        layer_id=self.layer_id,
+                        swa_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
+                        kv=kv,
+                        kv_weight=self.kv_norm.weight.data,
+                        eps=self.eps,
+                        freqs_cis=self.freqs_cis,
+                        positions=global_positions,
+                    )
                 kv = None
             elif in_replay_tail_graph() and not _is_hip:
                 # HIP's store target in the tail layers is the backend's pinned tail
@@ -4194,10 +4258,18 @@ class DeepseekV4Model(nn.Module):
                 if quant_config is not None and quant_config.get_name() == "expert_pack"
                 else None
             )
+            embed_enable_tp = (
+                not is_dp_attention_enabled()
+                and not envs.SGLANG_ENABLE_EMBED_REPLICATION.get()
+                and not (
+                    is_dsa_enable_prefill_cp()
+                    and not getattr(config, "tie_word_embeddings", False)
+                )
+            )
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
-                enable_tp=not is_dp_attention_enabled(),
+                enable_tp=embed_enable_tp,
                 quant_config=embedding_quant_config,
                 prefix=add_prefix("embed_tokens", prefix),
             )

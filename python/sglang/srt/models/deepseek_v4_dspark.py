@@ -867,11 +867,21 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         )
 
         if self.uses_own_vocab_modules:
+            from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
+
+            embed_enable_tp = (
+                not is_dp_attention_enabled()
+                and not envs.SGLANG_ENABLE_EMBED_REPLICATION.get()
+                and not (
+                    is_dsa_enable_prefill_cp()
+                    and not getattr(config, "tie_word_embeddings", False)
+                )
+            )
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
                 prefix=add_prefix("embed_tokens", prefix),
-                enable_tp=not is_dp_attention_enabled(),
+                enable_tp=embed_enable_tp,
             )
             self.lm_head = ParallelLMHead(
                 config.vocab_size,

@@ -68,10 +68,21 @@ class DeepseekV4ModelNextN(nn.Module):
         self.config = config
         self.vocab_size = config.vocab_size
 
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
+
+        embed_enable_tp = (
+            not is_dp_attention_enabled()
+            and not envs.SGLANG_ENABLE_EMBED_REPLICATION.get()
+            and not (
+                is_dsa_enable_prefill_cp()
+                and not getattr(config, "tie_word_embeddings", False)
+            )
+        )
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
-            enable_tp=not is_dp_attention_enabled(),
+            enable_tp=embed_enable_tp,
             prefix=add_prefix("embed_tokens", prefix),
         )
 
