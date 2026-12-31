@@ -23,11 +23,11 @@ if TYPE_CHECKING:
 FP4_INDEXER_HEAD_DIM = 128
 # Slab width: the real-data candidate maximum is ~6K per row (DESIGN.md).
 FP4_INDEXER_CAP = 12288
-# KV ring depth, 16 KB fp4 + 1 KB scales per stage (DeepGEMM uses 10): the time is flat from 6 up (B300), and the
-# 4-row config spends the smem on the staging ring instead.
+# KV ring depth: SM100 uses 16 KB fp4 + 1 KB scales per stage (256 keys/tile);
+# SM120 uses 8 KB fp4 + 512 B scales per stage (128 keys/tile) within 99 KB SMEM.
 DEFAULT_KV_STAGES = {64: 8, 32: 6}
-# Staging-ring depth in 256-key tiles (BLOCK_Q x 512 B each); the sample tiles of a block stay in the ring until its
-# threshold is selected, so the sample cap is the ring minus 8.
+DEFAULT_KV_STAGES_SM120 = {64: 6, 32: 6}
+# Staging-ring depth in 256-key tiles (SM100 only; SM120 filters in registers).
 DEFAULT_DRAIN_SLOTS = {64: 40, 32: 28}
 
 
@@ -41,10 +41,15 @@ class Fp4IndexerCandidates(NamedTuple):
 
 
 @cache_once
-def is_fp4_indexer_supported() -> bool:
+def _fp4_indexer_arch_major() -> int:
     if torch.version.cuda is None or not torch.cuda.is_available():
-        return False
-    return torch.cuda.get_device_capability()[0] == 10
+        return 0
+    return torch.cuda.get_device_capability()[0]
+
+
+@cache_once
+def is_fp4_indexer_supported() -> bool:
+    return _fp4_indexer_arch_major() in (10, 12)
 
 
 # Blocks are scheduled dynamically from a [1] int32 counter that each launch leaves zeroed. One per process: launches
@@ -62,11 +67,26 @@ def _sched_workspace(device: torch.device) -> torch.Tensor:
 
 
 @cache_once
-def _jit_fp4_indexer_module(num_heads: int, kv_stages: int, drain_slots: int) -> Module:
-    if not is_fp4_indexer_supported():
-        raise RuntimeError("fp4_indexer_candidates requires CUDA SM100")
+def _jit_fp4_indexer_module(
+    num_heads: int, kv_stages: int, drain_slots: int, weights_dtype: torch.dtype
+) -> Module:
+    arch_major = _fp4_indexer_arch_major()
+    if arch_major not in (10, 12):
+        raise RuntimeError("fp4_indexer_candidates requires CUDA SM100 or SM120")
     if num_heads not in (32, 64):
         raise RuntimeError(f"num_heads must be 32 or 64, got {num_heads}")
+    if arch_major == 12:
+        if weights_dtype not in (torch.bfloat16, torch.float32):
+            raise RuntimeError(
+                f"SM120 fp4_indexer_candidates weights must be bf16 or fp32, got {weights_dtype}"
+            )
+        args = make_cpp_args(weights_dtype, num_heads, kv_stages)
+        return load_jit(
+            "dsa_prefill_fp4_indexer_sm120",
+            *args,
+            cuda_files=["dsa/litetopk_prefill/fp4_indexer_sm120.cuh"],
+            cuda_wrappers=[("run", f"Fp4IndexerSm120Kernel<{args}>::run")],
+        )
     args = make_cpp_args(num_heads, kv_stages, drain_slots)
     return load_jit(
         "dsa_prefill_fp4_indexer",
@@ -109,8 +129,13 @@ def fp4_indexer_candidates(
     ``[rows]`` int32. ``num_ctas`` 0 launches one persistent CTA per SM.
     """
     rows, num_heads = q_sf.shape
+    arch_major = _fp4_indexer_arch_major()
     if kv_stages is None:
-        kv_stages = DEFAULT_KV_STAGES[num_heads]
+        kv_stages = (
+            DEFAULT_KV_STAGES_SM120[num_heads]
+            if arch_major == 12
+            else DEFAULT_KV_STAGES[num_heads]
+        )
     if drain_slots is None:
         drain_slots = DEFAULT_DRAIN_SLOTS[num_heads]
     if out is None:
@@ -127,7 +152,7 @@ def fp4_indexer_candidates(
             overflow=torch.empty((rows,), dtype=torch.int32, device=device),
             samples=torch.empty((rows,), dtype=torch.int32, device=device),
         )
-    _jit_fp4_indexer_module(num_heads, kv_stages, drain_slots).run(
+    _jit_fp4_indexer_module(num_heads, kv_stages, drain_slots, weights.dtype).run(
         q_fp4,
         q_sf,
         kv_fp4,

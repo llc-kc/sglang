@@ -1691,6 +1691,7 @@ class EngramEmbedding(nn.Module):
         scales: torch.Tensor,
         copied: torch.cuda.Event,
         hash_shape: torch.Size,
+        consumed_event: Optional[torch.cuda.Event] = None,
     ) -> torch.Tensor:
         """Dequantize this layer's staged rows into [*hash_shape, dim]; rows past the
         staged ones (prefill graph padding) are zero."""
@@ -1713,6 +1714,8 @@ class EngramEmbedding(nn.Module):
             row_hi=rows.shape[0],
             mxfp4=self.mxfp4,
         )
+        if consumed_event is not None:
+            consumed_event.record(stream)
         return out
 
     def _lookup(self, indices: torch.Tensor) -> torch.Tensor:
@@ -2097,9 +2100,14 @@ class Engram(nn.Module):
         """The rows the scheduler staged for this batch, else the table lookup."""
         staged = None if forward_batch is None else forward_batch.engram_staged_rows
         if staged is not None:
-            rows = self.embed.dequant_staged(
-                *staged[self.layer_hash_index], hash_ids.shape
-            )
+            entry = staged[self.layer_hash_index]
+            if hasattr(entry, "resolve"):
+                s_rows, s_scales, s_copied, s_consumed = entry.resolve()
+                rows = self.embed.dequant_staged(
+                    s_rows, s_scales, s_copied, hash_ids.shape, consumed_event=s_consumed
+                )
+            else:
+                rows = self.embed.dequant_staged(*entry, hash_ids.shape)
             if envs.SGLANG_DEBUG_ENGRAM_STAGING.get():
                 self._check_staged(rows, hash_ids, forward_batch, cp_all_tokens)
             return rows

@@ -184,8 +184,16 @@ class TopKSelector:
         page_size = metadata.compressed_page_size
         if self.backend.is_sgl_kernel():
             if logits.dtype == torch.bfloat16:
-                topk_transform_paged_bf16(logits, seq_lens, page_table, out, page_size)
-            elif metadata.use_topk_v2:
+                from sglang.kernels.ops.attention.deep_select import (
+                    is_deep_select_supported,
+                )
+
+                if is_deep_select_supported():
+                    topk_transform_paged_bf16(
+                        logits, seq_lens, page_table, out, page_size
+                    )
+                    return
+            if metadata.use_topk_v2:
                 topk_transform_paged_v2(
                     logits,
                     seq_lens,
@@ -278,19 +286,23 @@ def _sgl_kernel_ragged(
     out: torch.Tensor,
     offsets: Optional[torch.Tensor] = None,
 ) -> None:
-    """DeepSelect for bf16 scores, top-k v2 for fp32."""
+    """DeepSelect for bf16 scores where supported, else top-k v2 (supports both fp32 and bf16)."""
     if scores.dtype == torch.bfloat16:
-        from sglang.kernels.ops.attention.deep_select import topk
-
-        topk(
-            scores,
-            out.shape[1],
-            end=lens,
-            output_idx=out,
-            output_idx_offset=offsets,
-            idx_oob_fill_value=-1,
+        from sglang.kernels.ops.attention.deep_select import (
+            is_deep_select_supported,
+            topk,
         )
-        return
+
+        if is_deep_select_supported():
+            topk(
+                scores,
+                out.shape[1],
+                end=lens,
+                output_idx=out,
+                output_idx_offset=offsets,
+                idx_oob_fill_value=-1,
+            )
+            return
     if offsets is None:
         offsets = torch.zeros_like(lens)
     topk_transform_ragged_v2(scores, lens, out_offsets=offsets, out_indices=out)

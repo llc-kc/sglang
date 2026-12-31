@@ -110,8 +110,13 @@ struct TopKCandidatesBF16Impl {
     };
   };
   static constexpr uint32_t kSmemBytes = sizeof(Smem);
-  // the launch-bounds occupancy target: whatever the shared memory allows on a 228 KB SM
-  static constexpr uint32_t kOccupancy = std::min(228u * 1024u / (kSmemBytes + 1024u), 2048u / kBlockSize);
+  // the launch-bounds occupancy target: whatever the shared memory allows on SM100 (228 KB) or SM120 (99 KB)
+#if defined(SGL_CUDA_ARCH) && (SGL_CUDA_ARCH >= 1200)
+  static constexpr uint32_t kMaxSmemPerSM = 100u * 1024u;
+#else
+  static constexpr uint32_t kMaxSmemPerSM = 228u * 1024u;
+#endif
+  static constexpr uint32_t kOccupancy = std::min(kMaxSmemPerSM / (kSmemBytes + 1024u), 2048u / kBlockSize);
 
   Smem& smem;
   const uint32_t tx, warp_id, lane_id;

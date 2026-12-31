@@ -6,8 +6,25 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.arch import current_arch
+from sglang.kernels.jit.utils import (
+    cache_once,
+    is_arch_support_pdl,
+    load_jit,
+    make_cpp_args,
+)
 from sglang.kernels.ops.quantization.mxfp8_epilogue import mxfp8_epilogue
+
+
+@cache_once
+def _jit_rmsnorm_mxfp8_module(hidden: int):
+    args = make_cpp_args(hidden, is_arch_support_pdl())
+    return load_jit(
+        "rmsnorm_mxfp8_sm120",
+        *args,
+        cuda_files=["layernorm/rmsnorm_mxfp8_sm120.cuh"],
+        cuda_wrappers=[("run", f"RmsNormMxfp8Kernel<{args}>::run")],
+    )
 
 
 @triton.jit
@@ -87,6 +104,15 @@ def rmsnorm_mxfp8(
     s = torch.empty(
         (k // 32) * triton.cdiv(m, 128) * 128, dtype=torch.uint8, device=x.device
     )
+    if (
+        current_arch().is_sm(12)
+        and k % 256 == 0
+        and 256 <= k <= 4096
+        and x.stride(0) % 8 == 0
+        and (x.data_ptr() & 15) == 0
+    ):
+        _jit_rmsnorm_mxfp8_module(k).run(x, weight, y, q, s, float(eps))
+        return y, q, s
     block = triton.next_power_of_2(k)
     num_warps = _num_warps(m, block)
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}

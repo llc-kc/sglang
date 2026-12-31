@@ -25,7 +25,7 @@ using device::math::fast_mod_div_u32_t;
 /// `kv_input` and `kv_state` rows are `2 * kHeadDim` floats, kv then score.
 /// `kv_output` is the pre-RoPE latent, for the index-K branch's `wk`.
 struct Compress2DecodeParams {
-  const float* __restrict__ kv_input;  // [num_tokens, 2 * kHeadDim] fp32
+  const void* __restrict__ kv_input;  // [num_tokens or cp_size*cp_rank_len, 2 * kHeadDim] fp32 or bf16
   /// `CompressStatePool`'s flat `KVAndScore` buffer, `[size, 2 * kHeadDim]` fp32, kv in the low
   /// half and score in the high half; a request's pending pair lives at `req * ring_size + pos % ring_size`.
   float* __restrict__ kv_state;
@@ -38,7 +38,36 @@ struct Compress2DecodeParams {
   uint8_t* __restrict__ kvcache;           // [npages, kPageBytes] uint8
   fast_mod_div_u32_t ring_size;            // Positions per request slot in the pair-state ring.
   float eps;
+  uint32_t cp_size;      // >1 reads rank-major CP interleave layout directly
+  uint32_t cp_rank_len;  // rows per rank in kv_input when cp_size > 1
 };
+
+SGL_DEVICE int64_t c2_input_row(uint32_t row, uint32_t cp_size, uint32_t cp_rank_len) {
+  return cp_size > 1u ? static_cast<int64_t>(row % cp_size) * cp_rank_len + (row / cp_size)
+                      : static_cast<int64_t>(row);
+}
+
+template <typename InputT, uint32_t kVecSize>
+SGL_DEVICE void load_c2_input_vec(
+    const void* __restrict__ base,
+    int64_t row,
+    int64_t stride,
+    uint32_t offset,
+    device::AlignedVector<float, kVecSize>& out) {
+  using namespace device;
+  if constexpr (std::is_same_v<InputT, fp32_t>) {
+    out.load(static_cast<const float*>(base) + row * stride, offset);
+  } else {
+    AlignedVector<bf16x2_t, kVecSize / 2> b;
+    b.load(static_cast<const bf16_t*>(base) + row * stride, offset);
+#pragma unroll
+    for (uint32_t i = 0; i < kVecSize / 2; ++i) {
+      const auto [x, y] = cast<fp32x2_t>(b[i]);
+      out[i * 2 + 0] = x;
+      out[i * 2 + 1] = y;
+    }
+  }
+}
 
 /// Elements per thread; 256 threads per token measured fastest on B200 decode batches.
 /// At (512, 64) it also keeps the nope/rope split warp-aligned, as the fp8 amax reduction requires.
@@ -73,6 +102,7 @@ template <
     int64_t kHeadDim,
     int64_t kRopeDim,
     int32_t kPageBits,
+    typename InputT,
     typename PosT,
     typename LocT,
     deepseek_v4::KVLayout kLayout,
@@ -120,9 +150,10 @@ __global__ __launch_bounds__(kHeadDim / kC2VecSize) void flash_c2_decode_kernel(
   }
   const auto rid = params.req[row];
 
+  const int64_t in_row = c2_input_row(row, params.cp_size, params.cp_rank_len);
   fp32_vec_t kv_new, score_new;
-  kv_new.load(params.kv_input + row * kStride, tx);
-  score_new.load(params.kv_input + row * kStride, tx + kCTASize);
+  load_c2_input_vec<InputT, kVecSize>(params.kv_input, in_row, kStride, tx, kv_new);
+  load_c2_input_vec<InputT, kVecSize>(params.kv_input, in_row, kStride, tx + kCTASize, score_new);
 
   const auto ring = static_cast<int64_t>(rid) * params.ring_size;
   const auto write_offset = static_cast<uint32_t>(pos) % params.ring_size;
@@ -131,17 +162,24 @@ __global__ __launch_bounds__(kHeadDim / kC2VecSize) void flash_c2_decode_kernel(
   const auto read_row = ring + read_offset;
 
   fp32_vec_t kv_old, score_old;
-  const float* partner = params.kv_state + read_row * kStride;
+  bool partner_from_input = false;
   if constexpr (kMode == C2Mode::Verify) {
-    if (blockIdx.x != 0) partner = params.kv_input + static_cast<int64_t>(row - 1) * kStride;
+    partner_from_input = (blockIdx.x != 0);
   }
   if constexpr (kMode == C2Mode::Prefill) {
     if (row > 0 && params.req[row - 1] == rid && pos_ptr[row - 1] == pos - 1 && loc_ptr[row - 1] != 0) {
-      partner = params.kv_input + static_cast<int64_t>(row - 1) * kStride;
+      partner_from_input = true;
     }
   }
-  kv_old.load(partner, tx);
-  score_old.load(partner, tx + kCTASize);
+  if (partner_from_input) {
+    const int64_t prev_in_row = c2_input_row(row - 1, params.cp_size, params.cp_rank_len);
+    load_c2_input_vec<InputT, kVecSize>(params.kv_input, prev_in_row, kStride, tx, kv_old);
+    load_c2_input_vec<InputT, kVecSize>(params.kv_input, prev_in_row, kStride, tx + kCTASize, score_old);
+  } else {
+    const float* partner = params.kv_state + read_row * kStride;
+    kv_old.load(partner, tx);
+    score_old.load(partner, tx + kCTASize);
+  }
 
   if constexpr (kMode != C2Mode::Prefill) {
     // CUDA graph padding case
@@ -298,7 +336,7 @@ __global__ __launch_bounds__(kHeadDim / kC2VecSize) void flash_c2_decode_kernel(
 /// a chunk whose first row is odd and whose last row is even reads and writes the same ring
 /// slot. grid = `ring_size x num_reqs`, CTA (k, i) parks the k-th row from the end of request i,
 /// one float4 per thread; those rows are consecutive positions, so their slots are distinct.
-template <int64_t kHeadDim, typename PosT, typename LocT, bool kUsePDL>
+template <int64_t kHeadDim, typename InputT, typename PosT, typename LocT, bool kUsePDL>
 __global__ __launch_bounds__(kHeadDim / 2) void c2_prefill_store_kernel(
     const Compress2DecodeParams params,
     const int32_t* __restrict__ extend_start_loc,
@@ -314,14 +352,15 @@ __global__ __launch_bounds__(kHeadDim / 2) void c2_prefill_store_kernel(
   const auto len = extend_seq_lens[blockIdx.y];
   const auto start_loc = extend_start_loc[blockIdx.y];
   if (bx >= len) return;
-  const auto row = start_loc + (len - 1 - bx);
+  const auto row = static_cast<uint32_t>(start_loc + (len - 1 - bx));
   const auto rid = params.req[row];
   const auto out = static_cast<const LocT*>(params.raw_out_loc)[row];
   const auto pos = static_cast<uint32_t>(static_cast<const PosT*>(params.positions)[row]);
   const auto dst_row = rid * params.ring_size + pos % params.ring_size;
   if (out == 0) return;
+  const int64_t in_row = c2_input_row(row, params.cp_size, params.cp_rank_len);
   vec_t buf;
-  buf.load(params.kv_input + row * kStride, threadIdx.x);
+  load_c2_input_vec<InputT, 4>(params.kv_input, in_row, kStride, threadIdx.x, buf);
   PDLTriggerSecondary<kUsePDL>();
   buf.store(params.kv_state + dst_row * kStride, threadIdx.x);
 }
@@ -332,22 +371,30 @@ struct FlashCompress2Kernel {
   static constexpr int32_t kPageBits = std::bit_width(kPageSize) - 1;
   static constexpr int64_t kPageBytes = deepseek_v4::kv_page_bytes<kLayout>(kPageSize);
   static_assert(kLayout != deepseek_v4::KVLayout::V4 || kPageBytes == host::div_ceil(584ll * kPageSize, 576) * 576);
-  template <C2Mode kMode, typename PosT, typename LocT>
+  template <C2Mode kMode, typename InputT, typename PosT, typename LocT>
   static constexpr auto kernel =
-      flash_c2_decode_kernel<kMode, kHeadDim, kRopeDim, kPageBits, PosT, LocT, kLayout, kUsePDL>;
-  template <typename PosT, typename LocT>
-  static constexpr auto store_kernel = c2_prefill_store_kernel<kHeadDim, PosT, LocT, kUsePDL>;
+      flash_c2_decode_kernel<kMode, kHeadDim, kRopeDim, kPageBits, InputT, PosT, LocT, kLayout, kUsePDL>;
+  template <typename InputT, typename PosT, typename LocT>
+  static constexpr auto store_kernel = c2_prefill_store_kernel<kHeadDim, InputT, PosT, LocT, kUsePDL>;
 
-  /// \brief The (`positions`, `raw_out_loc`) dtype pair, resolved at run time.
+  /// \brief The (`kv_input`, `positions`, `raw_out_loc`) dtype triple, resolved at run time.
   template <C2Mode kMode>
-  static auto select(const bool pos_i32, const bool loc_i32) {
-    if (pos_i32) return loc_i32 ? kernel<kMode, int32_t, int32_t> : kernel<kMode, int32_t, int64_t>;
-    return loc_i32 ? kernel<kMode, int64_t, int32_t> : kernel<kMode, int64_t, int64_t>;
+  static auto select(const bool in_bf16, const bool pos_i32, const bool loc_i32) {
+    if (in_bf16) {
+      if (pos_i32) return loc_i32 ? kernel<kMode, bf16_t, int32_t, int32_t> : kernel<kMode, bf16_t, int32_t, int64_t>;
+      return loc_i32 ? kernel<kMode, bf16_t, int64_t, int32_t> : kernel<kMode, bf16_t, int64_t, int64_t>;
+    }
+    if (pos_i32) return loc_i32 ? kernel<kMode, fp32_t, int32_t, int32_t> : kernel<kMode, fp32_t, int32_t, int64_t>;
+    return loc_i32 ? kernel<kMode, fp32_t, int64_t, int32_t> : kernel<kMode, fp32_t, int64_t, int64_t>;
   }
 
-  static auto select_store(const bool pos_i32, const bool loc_i32) {
-    if (pos_i32) return loc_i32 ? store_kernel<int32_t, int32_t> : store_kernel<int32_t, int64_t>;
-    return loc_i32 ? store_kernel<int64_t, int32_t> : store_kernel<int64_t, int64_t>;
+  static auto select_store(const bool in_bf16, const bool pos_i32, const bool loc_i32) {
+    if (in_bf16) {
+      if (pos_i32) return loc_i32 ? store_kernel<bf16_t, int32_t, int32_t> : store_kernel<bf16_t, int32_t, int64_t>;
+      return loc_i32 ? store_kernel<bf16_t, int64_t, int32_t> : store_kernel<bf16_t, int64_t, int64_t>;
+    }
+    if (pos_i32) return loc_i32 ? store_kernel<fp32_t, int32_t, int32_t> : store_kernel<fp32_t, int32_t, int64_t>;
+    return loc_i32 ? store_kernel<fp32_t, int64_t, int32_t> : store_kernel<fp32_t, int64_t, int64_t>;
   }
 
   // The sum of squares reduces through a fixed-size shared array, so the CTA must be whole warps.
@@ -404,7 +451,9 @@ struct FlashCompress2Kernel {
       const tvm::ffi::TensorView kvcache,
       const int64_t ring_size,
       const tvm::ffi::TensorView extend_start_loc,
-      const tvm::ffi::TensorView extend_seq_lens) {
+      const tvm::ffi::TensorView extend_seq_lens,
+      const int64_t cp_size,
+      const int64_t cp_rank_len) {
     using namespace host;
     auto B = SymbolicSize{"num_reqs"};
     auto device_ = SymbolicDevice{};
@@ -429,7 +478,9 @@ struct FlashCompress2Kernel {
         freqs_cis,
         kvcache,
         1,
-        &requests);
+        &requests,
+        cp_size,
+        cp_rank_len);
   }
 
  private:
@@ -455,14 +506,22 @@ struct FlashCompress2Kernel {
       const tvm::ffi::TensorView freqs_cis,
       const tvm::ffi::TensorView kvcache,
       const int64_t draft_len,
-      const StoreRequests* requests = nullptr) {
+      const StoreRequests* requests = nullptr,
+      const int64_t cp_size = 1,
+      const int64_t cp_rank_len = 0) {
     using namespace host;
 
     auto N = SymbolicSize{"num_tokens"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({N, kHeadDim * 2}).with_dtype<fp32_t>().with_device(device_).verify(kv_input);
+    auto in_dtype = SymbolicDType{};
+    CHECK_HOST(cp_size >= 1) << "cp_size must be >= 1, got " << cp_size;
+    if (cp_size > 1) {
+      TensorMatcher({-1, kHeadDim * 2}).with_dtype<fp32_t, bf16_t>(in_dtype).with_device(device_).verify(kv_input);
+    } else {
+      TensorMatcher({N, kHeadDim * 2}).with_dtype<fp32_t, bf16_t>(in_dtype).with_device(device_).verify(kv_input);
+    }
     TensorMatcher({-1, kHeadDim * 2}).with_dtype<fp32_t>().with_device(device_).verify(kv_state);
     // Only rows that complete a group are written.
     TensorMatcher({N, kHeadDim}).with_dtype<bf16_t>().with_device(device_).verify(kv_output);
@@ -483,13 +542,19 @@ struct FlashCompress2Kernel {
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     if (num_tokens == 0) return;
+    if (cp_size > 1) {
+      CHECK_HOST(cp_rank_len > 0 && kv_input.size(0) >= cp_size * cp_rank_len)
+          << "kv_input rows " << kv_input.size(0) << " < cp_size * cp_rank_len (" << cp_size * cp_rank_len << ")";
+      CHECK_HOST(cp_size * cp_rank_len >= num_tokens)
+          << "cp_size * cp_rank_len < num_tokens (" << num_tokens << ")";
+    }
     const auto is_verify = !kPrefill && draft_len > 1;
     CHECK_HOST(ring_size > 0 && draft_len >= 1);
     CHECK_HOST(!is_verify || num_tokens % draft_len == 0);
     CHECK_HOST(!is_verify || ring_size > draft_len)
         << "the pair-state ring (" << ring_size << ") must be wider than the draft length (" << draft_len << ")";
     const auto params = Compress2DecodeParams{
-        .kv_input = static_cast<const float*>(kv_input.data_ptr()),
+        .kv_input = kv_input.data_ptr(),
         .kv_state = static_cast<float*>(kv_state.data_ptr()),
         .kv_output = static_cast<bf16_t*>(kv_output.data_ptr()),
         .norm_weight = static_cast<const bf16_t*>(norm_weight.data_ptr()),
@@ -500,26 +565,29 @@ struct FlashCompress2Kernel {
         .kvcache = static_cast<uint8_t*>(kvcache.data_ptr()),
         .ring_size = static_cast<fast_mod_div_u32_t>(ring_size),
         .eps = eps,
+        .cp_size = static_cast<uint32_t>(cp_size),
+        .cp_rank_len = static_cast<uint32_t>(cp_rank_len),
     };
     // `LaunchKernel` is move-only, so each arm builds its own.
+    const auto in_bf16 = in_dtype.is_type<bf16_t>();
     const auto pos_i32 = pos_dtype.is_type<int32_t>();
     const auto loc_i32 = loc_dtype.is_type<int32_t>();
     if constexpr (kPrefill) {
-      const auto k = select<C2Mode::Prefill>(pos_i32, loc_i32);
+      const auto k = select<C2Mode::Prefill>(in_bf16, pos_i32, loc_i32);
       LaunchKernel(num_tokens, kBlockSize, device_.unwrap())  //
           .enable_pdl(kUsePDL)(k, params);
       if (requests->num_reqs == 0) return;
-      const auto store = select_store(pos_i32, loc_i32);
+      const auto store = select_store(in_bf16, pos_i32, loc_i32);
       const auto grid = dim3{static_cast<uint32_t>(ring_size), requests->num_reqs};
       LaunchKernel(grid, kHeadDim / 2, device_.unwrap())  //
           .enable_pdl(kUsePDL)(store, params, requests->extend_start_loc, requests->extend_seq_lens);
     } else if (is_verify) {
       const auto block = static_cast<uint32_t>(draft_len);
-      const auto k = select<C2Mode::Verify>(pos_i32, loc_i32);
+      const auto k = select<C2Mode::Verify>(in_bf16, pos_i32, loc_i32);
       LaunchKernel(dim3{block, num_tokens / block}, kBlockSize, device_.unwrap())  //
           .enable_pdl(kUsePDL)(k, params);
     } else {
-      const auto k = select<C2Mode::Decode>(pos_i32, loc_i32);
+      const auto k = select<C2Mode::Decode>(in_bf16, pos_i32, loc_i32);
       LaunchKernel(num_tokens, kBlockSize, device_.unwrap())  //
           .enable_pdl(kUsePDL)(k, params);
     }

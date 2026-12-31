@@ -84,6 +84,62 @@ __global__ __launch_bounds__(kBlockSize, 16)  //
   PDLTriggerSecondary<kUsePDL>();
 }
 
+// Token-parallel 128-bit vectorized Q-only RoPE: 1 CTA (256 threads) per token.
+// Each group of 8 lanes handles one 64-dim head (8 x 16B = 128B coalesced line);
+// 256 threads cover 32 heads per iteration (64 heads in 2 iterations), loading
+// freqs_cis[position] once per token instead of once per head and avoiding
+// per-warp integer div/mod.
+template <bool kUsePDL, bool kInverse, typename IndexType>
+__global__ __launch_bounds__(256, 4) void deepseek_q_rope_vec_kernel(
+    const __grid_constant__ FusedQKRopeParams param) {
+  using namespace device;
+  using Vec = AlignedVector<bf16x2_t, 4>;
+
+  const uint32_t batch_id = blockIdx.x;
+  const uint32_t sub = threadIdx.x & 7u;        // 0..7 -> 4 complex pairs (8 bf16)
+  const uint32_t head_lane = threadIdx.x >> 3;  // 0..31 -> head offset within CTA
+
+  const auto position = static_cast<const IndexType*>(param.positions)[batch_id];
+  const auto* freq_ptr = reinterpret_cast<const fp32x2_t*>(param.freqs_cis + position * kRopeDim) + sub * 4u;
+  fp32x2_t f[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    f[i] = __ldg(freq_ptr + i);
+  }
+
+  auto* q_row = static_cast<uint8_t*>(pointer::offset(param.q, batch_id * param.q_stride_batch));
+  const uint32_t num_heads = param.num_q_heads;
+  const int64_t head_stride = param.q_stride_head;
+
+  PDLWaitPrimary<kUsePDL>();
+
+  for (uint32_t h = head_lane; h < num_heads; h += 32u) {
+    auto* hp = reinterpret_cast<bf16x2_t*>(q_row + h * head_stride) + sub * 4u;
+    Vec v;
+    *reinterpret_cast<uint4*>(&v) = *reinterpret_cast<const uint4*>(hp);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const auto [x_real, x_imag] = cast<fp32x2_t>(v[i]);
+      fp32x2_t output;
+      if constexpr (kInverse) {
+        output = {
+            x_real * f[i].x + x_imag * f[i].y,
+            x_imag * f[i].x - x_real * f[i].y,
+        };
+      } else {
+        output = {
+            x_real * f[i].x - x_imag * f[i].y,
+            x_real * f[i].y + x_imag * f[i].x,
+        };
+      }
+      v[i] = cast<bf16x2_t>(output);
+    }
+    *reinterpret_cast<uint4*>(hp) = *reinterpret_cast<const uint4*>(&v);
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+}
+
 template <bool kUsePDL>
 struct FusedQKRopeKernel {
   // 4 kernel variants: {forward, inverse} x {int32, int64}
@@ -91,6 +147,10 @@ struct FusedQKRopeKernel {
   static constexpr auto kernel_fwd_i64 = deepseek_rope_kernel<kUsePDL, false, int64_t>;
   static constexpr auto kernel_inv_i32 = deepseek_rope_kernel<kUsePDL, true, int32_t>;
   static constexpr auto kernel_inv_i64 = deepseek_rope_kernel<kUsePDL, true, int64_t>;
+  static constexpr auto vec_fwd_i32 = deepseek_q_rope_vec_kernel<kUsePDL, false, int32_t>;
+  static constexpr auto vec_fwd_i64 = deepseek_q_rope_vec_kernel<kUsePDL, false, int64_t>;
+  static constexpr auto vec_inv_i32 = deepseek_q_rope_vec_kernel<kUsePDL, true, int32_t>;
+  static constexpr auto vec_inv_i64 = deepseek_q_rope_vec_kernel<kUsePDL, true, int64_t>;
 
   static void forward(
       const tvm::ffi::TensorView q,
@@ -156,6 +216,20 @@ struct FusedQKRopeKernel {
         .num_k_heads = num_k_heads,
         .batch_size = batch_size,
     };
+
+    const bool use_vec_q =
+        num_k_heads == 0 && num_q_heads >= 16 &&
+        (reinterpret_cast<uintptr_t>(params.q) & 15u) == 0 &&
+        (params.q_stride_head & 15) == 0 &&
+        (params.q_stride_batch & 15) == 0;
+    if (use_vec_q) {
+      using VecKernelType = decltype(vec_fwd_i32);
+      const VecKernelType vkernel =
+          inverse ? (pos_i32 ? vec_inv_i32 : vec_inv_i64) : (pos_i32 ? vec_fwd_i32 : vec_fwd_i64);
+      LaunchKernel(batch_size, 256u, device_.unwrap())  //
+          .enable_pdl(kUsePDL)(vkernel, params);
+      return;
+    }
 
     // dispatch: {inverse} x {pos_i32}
     using KernelType = decltype(kernel_fwd_i32);

@@ -24,7 +24,7 @@ namespace sglang {
 /// `wkv` GEMM output and its RoPE position is `positions`, not `positions - 1`.
 /// `kv_output` is the pre-RoPE latent, for the index-K branch's `wk` projection.
 struct Compress1DecodeParams {
-  const bf16_t* __restrict__ kv_input;     // [num_tokens, kHeadDim] bf16
+  const bf16_t* __restrict__ kv_input;     // [num_tokens or cp_size*cp_rank_len, kHeadDim] bf16
   bf16_t* __restrict__ kv_output;          // [num_tokens, kHeadDim] bf16, pre-RoPE
   const bf16_t* __restrict__ norm_weight;  // [kHeadDim] bf16
   const float* __restrict__ freqs_cis;     // [max_pos, kRopeDim] fp32, real/imag interleaved
@@ -32,6 +32,8 @@ struct Compress1DecodeParams {
   const void* __restrict__ out_loc;        // [num_tokens] LocT compressed slot; 0 marks a padded row
   uint8_t* __restrict__ kvcache;           // [npages, kPageBytes] uint8
   float eps;
+  uint32_t cp_size;      // >1 reads rank-major CP interleave layout directly
+  uint32_t cp_rank_len;  // rows per rank in kv_input when cp_size > 1
 };
 
 /// Elements per thread; 256 threads per token measured fastest on B200 decode batches.
@@ -96,8 +98,11 @@ __global__ __launch_bounds__(kHeadDim / kC1VecSize) void flash_c1_decode_kernel(
   float data[kVecSize];
   bf16_vec_t latent;
   {
+    const int64_t in_row = params.cp_size > 1u
+                               ? static_cast<int64_t>(row % params.cp_size) * params.cp_rank_len + (row / params.cp_size)
+                               : static_cast<int64_t>(row);
     bf16_vec_t input, weight;
-    input.load(params.kv_input + row * kHeadDim, tx);
+    input.load(params.kv_input + in_row * kHeadDim, tx);
     weight.load(params.norm_weight, tx);
 
     // `project` already returns bf16 at ratio 1, so `finish`'s `.to(bfloat16)`
@@ -262,18 +267,26 @@ struct FlashCompress1Kernel {
       const tvm::ffi::TensorView positions,
       const tvm::ffi::TensorView out_loc,
       const tvm::ffi::TensorView kvcache,
-      const float eps) {
+      const float eps,
+      const int64_t cp_size,
+      const int64_t cp_rank_len) {
     using namespace host;
 
     auto N = SymbolicSize{"num_tokens"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({N, kHeadDim})  //
-        .with_dtype<bf16_t>()
-        .with_device(device_)
-        .verify(kv_input)
-        .verify(kv_output);
+    CHECK_HOST(cp_size >= 1) << "cp_size must be >= 1, got " << cp_size;
+    if (cp_size > 1) {
+      TensorMatcher({-1, kHeadDim}).with_dtype<bf16_t>().with_device(device_).verify(kv_input);
+      TensorMatcher({N, kHeadDim}).with_dtype<bf16_t>().with_device(device_).verify(kv_output);
+    } else {
+      TensorMatcher({N, kHeadDim})  //
+          .with_dtype<bf16_t>()
+          .with_device(device_)
+          .verify(kv_input)
+          .verify(kv_output);
+    }
     TensorMatcher({kHeadDim}).with_dtype<bf16_t>().with_device(device_).verify(norm_weight);
     // Real/imag interleaved, so the trailing dim is kRopeDim, not kRopeDim / 2.
     TensorMatcher({-1, kRopeDim}).with_dtype<fp32_t>().with_device(device_).verify(freqs_cis);
@@ -289,6 +302,12 @@ struct FlashCompress1Kernel {
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     if (num_tokens == 0) return;
+    if (cp_size > 1) {
+      CHECK_HOST(cp_rank_len > 0 && kv_input.size(0) >= cp_size * cp_rank_len)
+          << "kv_input rows " << kv_input.size(0) << " < cp_size * cp_rank_len (" << cp_size * cp_rank_len << ")";
+      CHECK_HOST(cp_size * cp_rank_len >= num_tokens)
+          << "cp_size * cp_rank_len < num_tokens (" << num_tokens << ")";
+    }
 
     const auto params = Compress1DecodeParams{
         .kv_input = static_cast<const bf16_t*>(kv_input.data_ptr()),
@@ -299,6 +318,8 @@ struct FlashCompress1Kernel {
         .out_loc = out_loc.data_ptr(),
         .kvcache = static_cast<uint8_t*>(kvcache.data_ptr()),
         .eps = eps,
+        .cp_size = static_cast<uint32_t>(cp_size),
+        .cp_rank_len = static_cast<uint32_t>(cp_rank_len),
     };
     const auto k = select(pos_dtype.is_type<int32_t>(), loc_dtype.is_type<int32_t>());
     LaunchKernel(num_tokens, kBlockSize, device_.unwrap())  //

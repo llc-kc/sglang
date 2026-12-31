@@ -14,6 +14,7 @@ from sglang.kernels.ops.attention.deep_select import (
 from sglang.kernels.ops.attention.dsa.litetopk_prefill import fp4_indexer_topk
 from sglang.kernels.ops.attention.dsv4.index_logits import (
     deep_gemm_fp4_paged_mqa_logits,
+    index_weights_dtype,
 )
 
 from .scoring import (
@@ -134,7 +135,7 @@ class FullTopKIndexer:
         fp4_indexer_topk(
             data.q_fp4,
             data.q_sf,
-            data.weights.to(torch.bfloat16),
+            data.weights.to(index_weights_dtype()),
             kv_fp4,
             kv_sf,
             data.request_starts,

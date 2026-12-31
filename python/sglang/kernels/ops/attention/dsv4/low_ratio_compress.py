@@ -61,11 +61,14 @@ def c1_decode_norm_rope_store(
     page_size: int,
     layout: Union[KVLayout, str] = KVLayout.V4,
     out: Optional[torch.Tensor] = None,
+    cp_size: int = 1,
+    cp_rank_len: int = 0,
 ) -> torch.Tensor:
     """RMSNorm ``kv_input`` and write the main KV slot, in a single launch.
 
-    :param kv_input: ``[num_tokens, head_dim]`` bf16, the raw ``wkv`` projection
-                     output.
+    :param kv_input: ``[num_tokens, head_dim]`` bf16 (or ``[cp_size * cp_rank_len, head_dim]``
+                     rank-major CP-gathered bf16 when ``cp_size > 1``), the raw ``wkv``
+                     projection output.
     :param norm_weight: ``[head_dim]`` bf16, promoted to fp32 for the multiply.
     :param positions: ``[num_tokens]`` int32 or int64, indexed into ``freqs_cis``
                       as-is: at ratio 1 the latent stands for the token itself,
@@ -87,7 +90,8 @@ def c1_decode_norm_rope_store(
                 latent. Pass a persistent buffer under CUDA graphs.
     :return: ``out``, the pre-RoPE post-norm latent.
     """
-    num_tokens, head_dim = kv_input.shape
+    head_dim = kv_input.shape[1]
+    num_tokens = positions.shape[0]
     if out is None:
         out = kv_input.new_empty((num_tokens, head_dim))
 
@@ -103,6 +107,8 @@ def c1_decode_norm_rope_store(
         # HIP's fp8_e4m3_t is uint8_t, so the kernel matches the fp8 pool as bytes
         k_cache.view(torch.uint8) if is_hip_runtime() else k_cache,
         float(eps),
+        int(cp_size),
+        int(cp_rank_len),
     )
     return out
 
@@ -211,6 +217,8 @@ def c2_prefill_norm_rope_store(
     ring_size: int,
     layout: Union[KVLayout, str] = KVLayout.V4,
     out: Optional[torch.Tensor] = None,
+    cp_size: int = 1,
+    cp_rank_len: int = 0,
 ) -> torch.Tensor:
     """:func:`c2_decode_norm_rope_store` for an extend batch, then the ring write-back.
 
@@ -218,15 +226,18 @@ def c2_prefill_norm_rope_store(
     == 0``). An odd position pairs with the previous row when that row is the
     same request's previous position, else with its ring slot. Afterwards each
     request's last ``ring_size`` rows are saved to the ring, which a later step
-    reads for its first partner.
+    reads for its first partner. ``kv_input`` may be fp32 or bf16 (promoted to
+    fp32 in registers), and when ``cp_size > 1`` is read directly in rank-major
+    CP interleave layout without an intermediate interleave copy.
 
     :param extend_start_loc: int32 ``[num_reqs]``, each request's first row.
     :param extend_seq_lens: int32 ``[num_reqs]``, each request's row count.
     :return: ``out``, ``[num_tokens, head_dim]`` bf16. Only the rows of odd
              positions are written; the rest are left as they were.
     """
-    num_tokens, fused_dim = kv_input.shape
+    fused_dim = kv_input.shape[1]
     head_dim = fused_dim // 2
+    num_tokens = positions.shape[0]
     if out is None:
         out = kv_input.new_empty((num_tokens, head_dim), dtype=torch.bfloat16)
 
@@ -247,5 +258,7 @@ def c2_prefill_norm_rope_store(
         ring_size,
         extend_start_loc,
         extend_seq_lens,
+        int(cp_size),
+        int(cp_rank_len),
     )
     return out

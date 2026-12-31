@@ -14,6 +14,7 @@ from sglang.kernels.ops.attention.dsa.litetopk_prefill import is_fp4_indexer_sup
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
 from sglang.kernels.ops.attention.dsv4.index_logits import (
     flat_index_logits_widen_to_fp8,
+    index_logits_dtype,
     index_weights_dtype,
 )
 from sglang.srt.environ import envs
@@ -99,14 +100,18 @@ def make_full_topk_indexer(
     selector: TopKSelector,
 ) -> FullTopKIndexer:
     # Prefill top-k from the sampled-threshold fp4 indexer (kernels/ops/attention/dsa/litetopk_prefill) where it
-    # reproduces the DeepGEMM path: bf16 head weights, 32 or 64 index heads, a supported top-k.
+    # reproduces the DeepGEMM path: bf16 logits (bf16 head weights on SM100, fp32 head weights on SM120),
+    # 32 or 64 index heads, a supported top-k.
     # It fuses its own selection, so FlashInfer keeps the dense path.
     use_prefill_lite_topk = (
         selector.backend.is_sgl_kernel()
         and envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.get()
         and _use_deep_gemm_prefill()
         and is_fp4_indexer_supported()
-        and index_weights_dtype() == torch.bfloat16
+        and (
+            index_weights_dtype() == torch.bfloat16
+            or (current_arch().is_sm(12) and index_logits_dtype() == torch.bfloat16)
+        )
         and index_heads in (32, 64)
         and index_topk in (512, 1024, 2048)
     )

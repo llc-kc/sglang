@@ -17,7 +17,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 pytestmark = pytest.mark.skipif(
-    not is_fp4_indexer_supported(), reason="the fp4 prefill indexer needs SM100"
+    not is_fp4_indexer_supported(), reason="the fp4 prefill indexer needs SM100 or SM120"
 )
 
 
@@ -69,10 +69,15 @@ def make_inputs(heads, requests, ratio, seed):
 def reference_logits(inp):
     from deep_gemm import fp8_fp4_mqa_logits
 
+    weights = (
+        inp["weights"].float()
+        if torch.cuda.get_device_capability()[0] >= 12
+        else inp["weights"]
+    )
     return fp8_fp4_mqa_logits(
         (inp["q_fp4"], inp["q_sf"]),
         (inp["kv_fp4"], inp["kv_sf"]),
-        inp["weights"],
+        weights,
         inp["ks"],
         inp["ke"],
         False,
