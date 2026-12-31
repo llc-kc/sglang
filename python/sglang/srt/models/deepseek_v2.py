@@ -1018,6 +1018,7 @@ class DeepseekV2MoE(nn.Module):
                 or get_moe_a2a_backend().is_flashinfer()
                 or get_moe_a2a_backend().is_megamoe()
                 or get_moe_a2a_backend().is_flashinfer_megamoe()
+                or get_moe_a2a_backend().is_sm120_dma_tbo()
                 or get_moe_a2a_backend().is_deepep_v2()
                 or get_moe_a2a_backend().is_ascend_ops()
                 or should_use_flashinfer_cutlass_moe_fp4_allgather()
@@ -1269,6 +1270,22 @@ class DeepseekV2MoE(nn.Module):
                 input_ids_global=input_ids_global,
             )
 
+        if self.moe_a2a_backend.is_sm120_dma_tbo():
+            from sglang.srt.layers.moe.sm120_dma_tbo import forward_sm120_dma_tbo_moe
+
+            use_vision_topk = (
+                self.gate.e_score_correction_bias_vl is not None and not self.is_hash
+            )
+            return forward_sm120_dma_tbo_moe(
+                self,
+                hidden_states,
+                forward_batch,
+                gemm_output_zero_allocator=gemm_output_zero_allocator,
+                input_ids_global=input_ids_global,
+                skip_shared_experts=skip_shared_experts,
+                use_vision_topk=use_vision_topk,
+            )
+
         use_vision_topk = (
             self.gate.e_score_correction_bias_vl is not None and not self.is_hash
         )
@@ -1421,7 +1438,9 @@ class DeepseekV2MoE(nn.Module):
         if should_quant_routed_input_nvfp4:
             self.routed_quant_stream.wait_stream(current_stream)
         has_shared_output = (
-            hidden_states.shape[0] > 0 and self.num_fused_shared_experts == 0
+            hidden_states.shape[0] > 0
+            and self.num_fused_shared_experts == 0
+            and not getattr(self, "_flashinfer_megamoe_fused_shared", False)
         )
 
         # router_logits: (num_tokens, n_experts)
@@ -1633,6 +1652,8 @@ class DeepseekV2MoE(nn.Module):
             self.shared_experts.gate_up_proj
         ):
             return self.forward_cpu(hidden_states)
+        if getattr(self, "_flashinfer_megamoe_fused_shared", False):
+            skip_shared_experts = True
         defer_shared = not self.experts.moe_runner_config.inplace
         # PoC (SGLANG_DP_SHARED_EXPERT_LOCAL): shared expert is computed on the LOCAL
         # hidden in the decoder layer (before the dp gather) and added after the

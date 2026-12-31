@@ -14,5 +14,7 @@ def load_ipc_a2a_sync():
             ("spin_wait", "ipc_a2a::spin_wait"),
             ("bump_signal", "ipc_a2a::bump_signal"),
             ("wait_peers", "ipc_a2a::wait_peers"),
+            ("write_signal", "ipc_a2a::write_signal"),
+            ("wait_peers_u32", "ipc_a2a::wait_peers_u32"),
         ],
     )

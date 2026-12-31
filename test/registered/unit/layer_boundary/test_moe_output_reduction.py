@@ -21,7 +21,7 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def a2a(name=None):
-    names = ("flashinfer", "pplx", "flashinfer_megamoe")
+    names = ("flashinfer", "pplx", "flashinfer_megamoe", "sm120_dma_tbo")
     return types.SimpleNamespace(
         **{f"is_{n}": (lambda n=n: n == name) for n in names},
         is_none=lambda: name is None,
@@ -128,6 +128,7 @@ class TestReplicatedMoeOutput(CustomTestCase):
         for config in (
             {},
             {"backend": "flashinfer"},
+            {"backend": "sm120_dma_tbo"},
             {"fp4_allgather": True},
             {"reduce_scatterv": True},
         ):

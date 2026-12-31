@@ -421,12 +421,6 @@ def validate_flashinfer_megamoe_sm120(server_args: Any) -> None:
             "FlashInfer MegaMOE on SM120 requires an expert-parallel size of at "
             "least 2."
         )
-    if cfg.enable_eplb:
-        raise ValueError(
-            "FlashInfer MegaMOE on SM120 does not support --enable-eplb; static "
-            "expert placement (--init-expert-location, "
-            "--ep-num-redundant-experts) is supported."
-        )
     if cfg.speculative_algorithm and cfg.speculative_moe_runner_backend is None:
         raise ValueError(
             "Speculative decoding is not validated with FlashInfer MegaMOE on "
@@ -544,6 +538,39 @@ def handle_a2a_moe(server_args: Any):
         logger.info(
             "FlashInfer MegaMOE is enabled. The expert parallel size is "
             "adjusted to be the same as the tensor parallel size[%s].",
+            cfg.tp_size,
+        )
+
+    if a2a_backend == "sm120_dma_tbo":
+        if get_platform().device_sm != 120:
+            raise ValueError(
+                "--moe-a2a-backend sm120_dma_tbo requires SM120 (RTX PRO 6000)."
+            )
+        if cfg.nnodes != 1 or cfg.tp_size < 2:
+            raise ValueError(
+                "--moe-a2a-backend sm120_dma_tbo requires single-node multi-GPU "
+                f"(nnodes=1, tp_size>=2), got nnodes={cfg.nnodes}, tp_size={cfg.tp_size}."
+            )
+        if not model_config_of(server_args).is_fp4_experts:
+            raise ValueError(
+                "--moe-a2a-backend sm120_dma_tbo currently supports only FP4-expert "
+                "(MXFP4) checkpoints such as DeepSeek-V4.1-Flash."
+            )
+        assert (
+            (attn_dp_enabled_of(cfg) and cfg.attn_dp_size == cfg.tp_size)
+            or cfg.attn_cp_size == cfg.tp_size
+        ), (
+            "sm120_dma_tbo requires --attn-dp-size or --attn-cp-size equal to --tp-size"
+        )
+        if resolved_view(server_args).moe_runner_backend == "auto":
+            declare_resolution(
+                server_args, "_handle_a2a_moe", moe_runner_backend="flashinfer_mxfp4"
+            )
+        assert resolved_view(server_args).moe_runner_backend == "flashinfer_mxfp4", (
+            "--moe-a2a-backend sm120_dma_tbo requires --moe-runner-backend flashinfer_mxfp4"
+        )
+        logger.info(
+            "SM120 Hardware-DMA P2P TBO MoE is enabled (ep_size=%s).",
             cfg.tp_size,
         )
 

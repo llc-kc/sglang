@@ -291,6 +291,7 @@ def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
         "deepep",
         "megamoe",
         "flashinfer_megamoe",
+        "sm120_dma_tbo",
         "mori",
         "ascend_ops",
     )

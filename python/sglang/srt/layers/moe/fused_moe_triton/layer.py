@@ -249,6 +249,7 @@ def create_moe_dispatcher(
         a2a_backend.is_none()
         or a2a_backend.is_megamoe()
         or a2a_backend.is_flashinfer_megamoe()
+        or a2a_backend.is_sm120_dma_tbo()
         or a2a_backend.is_ascend_fuseep()
     ):
         # ascend_fuseep bypasses the dispatcher abstraction (see

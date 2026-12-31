@@ -213,6 +213,7 @@ _SHARED_EXPERTS_EP_A2A_BACKENDS = (
     "deepep",
     "megamoe",
     "flashinfer_megamoe",
+    "sm120_dma_tbo",
     "mooncake",
     "ascend_ops",
     "ascend_fuseep",

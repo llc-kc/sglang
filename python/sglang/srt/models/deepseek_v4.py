@@ -5840,6 +5840,9 @@ class DeepseekV4ForCausalLM(
                 layer.bind_next(layers[i + 1] if i + 1 < len(layers) else None)
 
     def precompile_kernels_after_loading(self) -> None:
+        from sglang.srt.layers.moe.flashinfer_megamoe import (
+            attach_sm120_cake_shared_expert,
+        )
         from sglang.srt.layers.moe.mega_moe import (
             build_mega_moe_shared_weights,
             should_fuse_mega_moe_shared_experts,
@@ -5854,6 +5857,7 @@ class DeepseekV4ForCausalLM(
 
             register_fused_all_reduce_comm()
 
+        cake_shared_fused = 0
         for module in self.modules():
             if isinstance(
                 module, deepseek_v2.DeepseekV2MoE
@@ -5861,6 +5865,21 @@ class DeepseekV4ForCausalLM(
                 module.mega_shared_l1_weights, module.mega_shared_l2_weights = (
                     build_mega_moe_shared_weights(module.shared_experts)
                 )
+            elif isinstance(
+                module, deepseek_v2.DeepseekV2MoE
+            ) and attach_sm120_cake_shared_expert(module):
+                cake_shared_fused += 1
+        if cake_shared_fused:
+            torch.cuda.empty_cache()
+            log_info_on_rank0(
+                logger,
+                f"Fused FP8 shared expert into SM120 CAKE MegaMoE for {cake_shared_fused} layers.",
+            )
+
+        if get_moe_a2a_backend().is_sm120_dma_tbo():
+            from sglang.srt.layers.moe.sm120_dma_tbo import prewarm_sm120_dma_tbo_moe
+
+            prewarm_sm120_dma_tbo_moe(self)
 
         if _is_gfx95_supported:
             # only MQALayer routes wo_b through _hip.fused_wo_b

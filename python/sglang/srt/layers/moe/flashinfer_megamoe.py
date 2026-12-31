@@ -133,7 +133,9 @@ class FlashInferMegaMoeQuantInfo(MoeQuantInfo):
             self.mega_forward = forward_megamoe
 
 
-def _forward_megamoe_bucketed(mega: Any, tensors: Any) -> torch.Tensor:
+def _forward_megamoe_bucketed(
+    mega: Any, tensors: Any, *, routed_scaling_factor: float = 1.0
+) -> torch.Tensor:
     # The row bucket must match on every EP rank; the DP token counts are global,
     # so no per-call routing exchange (host sync) is needed and graphs can capture it.
     from sglang.srt.runtime_context import get_parallel
@@ -152,8 +154,40 @@ def _forward_megamoe_bucketed(mega: Any, tensors: Any) -> torch.Tensor:
                 "of the current step."
             )
         tokens_per_rank = max(counts, default=0)
-    # The cake kernel takes int64 expert ids; -1 marks a padded row.
+
+    # Fast fused Triton staging directly into the CAKE workspace inputs
+    # (100% bitwise identical to cake_staging.quantize_activations_k32,
+    # eliminating 5 eager PyTorch ops + 4 DtoD copies + topk_ids.to(int64) +
+    # post-kernel routed_scaling_factor multiplication).
+    rsf = float(routed_scaling_factor)
+    ws = getattr(mega, "_staged_workspace", None)
+    if (
+        ws is not None
+        and getattr(mega, "_staged_kernel", None) is not None
+        and getattr(mega, "_staged_transformed", None) is not None
+        and tensors.scales is None
+        and int(tensors.num_tokens) <= tokens_per_rank <= ws.max_rows
+    ):
+        from sglang.kernels.ops.moe.cake_sm120_staging import cake_sm120_fused_stage
+
+        rows = cake_sm120_fused_stage(
+            tensors.hidden_states,
+            tensors.topk_ids,
+            tensors.topk_weights,
+            x_fp8_out=ws.inputs["x_fp8"],
+            x_sf_out=ws.inputs["x_sf"],
+            topk_idx_out=ws.inputs["topk_idx"],
+            topk_weights_out=ws.inputs["topk_weights"],
+            routed_scaling_factor=rsf,
+        )
+        ws.staged_rows = rows
+        ws.staged_bound = tokens_per_rank
+        return mega.compute_staged(output=None)
+
+    # First call (or pre-quantized fallback): initialize staged handles via FlashInfer.
     tensors.topk_ids = tensors.topk_ids.to(torch.int64)
+    if rsf != 1.0:
+        tensors.topk_weights = tensors.topk_weights * rsf
     mega.stage_inputs(tensors, compile_tokens_per_rank=tokens_per_rank)
     return mega.compute_staged(output=None)
 
@@ -271,6 +305,7 @@ def _init_flashinfer_megamoe_layer_state(layer: FusedMoE) -> None:
     layer._flashinfer_megamoe_forward = None
     layer._flashinfer_megamoe_input_norm_const = None
     layer._flashinfer_megamoe_cake_weights = None
+    layer._flashinfer_megamoe_has_shared_expert = False
 
 
 def _get_or_init_flashinfer_megamoe_layer_state(layer: FusedMoE) -> Any:
@@ -509,10 +544,16 @@ def _cake_swiglu_limit(swiglu_limit: float | None) -> int:
 def _sm120_cake_megamoe_config(layer: FusedMoE) -> Any:
     from flashinfer.moe_ep import Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig
 
+    shared_expert = (
+        "fp8_in_kernel"
+        if getattr(layer, "_flashinfer_megamoe_has_shared_expert", False)
+        else None
+    )
     return Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig(
         intermediate_size=layer.intermediate_size_per_partition,
         top_k=layer.top_k,
         swiglu_limit=_cake_swiglu_limit(layer.moe_runner_config.swiglu_limit),
+        shared_expert=shared_expert,
         transport_table=envs.SGLANG_FLASHINFER_MEGAMOE_SM120_TRANSPORT_TABLE.get(),
     )
 
@@ -544,14 +585,203 @@ def _prepare_sm120_cake_weights(layer: FusedMoE) -> None:
         hidden_size=layer.hidden_size,
         intermediate_size=layer.intermediate_size_per_partition,
     )
-    # FC1 is a gate/up row permutation of w13 and FC2 is w2 itself: write FC1
-    # back into w13 so the experts stay resident only once.
+    # FC1 is a gate/up row permutation of w13 and FC2 is w2 itself: write back
+    # into w13/w2 so the experts stay resident only once and EPLB in-place moves
+    # update the exact backing tensors referenced by CAKE's TMA descriptors.
     w13.copy_(transformed.w1_fp4)
+    if transformed.w2_fp4.data_ptr() != w2.data_ptr():
+        w2.copy_(transformed.w2_fp4)
     copy_or_rebind_param(layer, "w13_weight_scale_inv", transformed.w1_sfb)
     copy_or_rebind_param(layer, "w2_weight_scale_inv", transformed.w2_sfb)
     layer._flashinfer_megamoe_cake_weights = dataclasses.replace(
-        transformed, w1_fp4=w13
+        transformed, w1_fp4=w13, w2_fp4=w2
     )
+
+
+def should_fuse_flashinfer_megamoe_sm120_shared_experts(moe: Any) -> bool:
+    """Whether a DeepSeek-style MoE module can fuse its FP8 shared expert into SM120 CAKE."""
+    if not (
+        _uses_sm120_cake()
+        and envs.SGLANG_FLASHINFER_MEGAMOE_SM120_FUSE_SHARED_EXPERT.get()
+        and moe.moe_a2a_backend.is_flashinfer_megamoe()
+        and moe.shared_experts is not None
+        and moe.num_fused_shared_experts == 0
+        and getattr(moe, "shared_experts_is_fp8", False)
+    ):
+        return False
+
+    experts = moe.experts
+    tw = getattr(experts, "_flashinfer_megamoe_cake_weights", None)
+    if tw is None or getattr(experts, "_flashinfer_megamoe_layer", None) is not None:
+        return False
+
+    if (
+        getattr(moe.shared_experts, "swiglu_limit", None)
+        != experts.moe_runner_config.swiglu_limit
+    ):
+        return False
+
+    gate_up = moe.shared_experts.gate_up_proj
+    down = moe.shared_experts.down_proj
+    w_bs = getattr(moe, "shared_experts_weight_block_size", None)
+    if w_bs is None or len(w_bs) != 2 or w_bs[1] != 32:
+        return False
+    if (
+        gate_up.weight.dtype != torch.float8_e4m3fn
+        or down.weight.dtype != torch.float8_e4m3fn
+    ):
+        return False
+    H, I = tw.hidden_size, tw.intermediate_size
+    if tuple(gate_up.weight.shape) != (2 * I, H) or tuple(down.weight.shape) != (H, I):
+        return False
+    if not hasattr(gate_up, "weight_scale_inv") or not hasattr(
+        down, "weight_scale_inv"
+    ):
+        return False
+    return True
+
+
+def attach_sm120_cake_shared_expert(moe: Any) -> bool:
+    """Fold ``moe.shared_experts`` FP8 weights into CAKE's ``fp8_in_kernel`` pack."""
+    if not should_fuse_flashinfer_megamoe_sm120_shared_experts(moe):
+        return False
+
+    import dataclasses
+
+    from flashinfer.moe_ep.backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cake.cake_weights import (
+        interleave_gate_up_rows,
+        pack_scales_kblock_major,
+        scale_vector_layout,
+        scale_vector_layout_inverse,
+    )
+
+    from sglang.srt.layers.quantization.fp8_utils import block_fp8_scale_to_mxfp8_e8m0
+    from sglang.srt.layers.utils.common import copy_or_rebind_param
+
+    experts = moe.experts
+    tw = experts._flashinfer_megamoe_cake_weights
+    H, I, L = tw.hidden_size, tw.intermediate_size, tw.local_experts
+    gate_up = moe.shared_experts.gate_up_proj
+    down = moe.shared_experts.down_proj
+    w_bs = moe.shared_experts_weight_block_size
+
+    try:
+        s_w13_scale = block_fp8_scale_to_mxfp8_e8m0(
+            gate_up.weight_scale_inv.data, (2 * I, H), w_bs
+        )
+        s_w2_scale = block_fp8_scale_to_mxfp8_e8m0(
+            down.weight_scale_inv.data, (H, I), w_bs
+        )
+    except ValueError as exc:
+        logger.warning(
+            "Skipping SM120 CAKE in-kernel shared expert on layer[%s]: %s",
+            getattr(experts, "layer_id", "?"),
+            exc,
+        )
+        return False
+
+    w1_b8 = interleave_gate_up_rows(gate_up.weight.data.view(torch.uint8), axis=0)
+    w2_b8 = down.weight.data.view(torch.uint8).contiguous()
+
+    # Replace the filler shared-expert segment (segment L) of w1_sfb / w2_sfb.
+    w1_words = H // 128
+    w2_words = I // 128
+    w1_routed_sf = scale_vector_layout_inverse(tw.w1_sfb, columns=2 * I)[
+        : L * w1_words
+    ]
+    w2_routed_sf = scale_vector_layout_inverse(tw.w2_sfb, columns=H)[: L * w2_words]
+
+    w1_shared_sf = pack_scales_kblock_major(
+        interleave_gate_up_rows(s_w13_scale, axis=0).unsqueeze(0)
+    )
+    w2_shared_sf = pack_scales_kblock_major(s_w2_scale.unsqueeze(0))
+
+    new_w1_sfb = scale_vector_layout(torch.cat([w1_routed_sf, w1_shared_sf], dim=0))
+    new_w2_sfb = scale_vector_layout(torch.cat([w2_routed_sf, w2_shared_sf], dim=0))
+
+    copy_or_rebind_param(experts, "w13_weight_scale_inv", new_w1_sfb)
+    copy_or_rebind_param(experts, "w2_weight_scale_inv", new_w2_sfb)
+    experts._flashinfer_megamoe_cake_weights = dataclasses.replace(
+        tw,
+        w1_sfb=experts.w13_weight_scale_inv.data,
+        w2_sfb=experts.w2_weight_scale_inv.data,
+        w1_b8=w1_b8,
+        w2_b8=w2_b8,
+        has_shared_expert=True,
+    )
+    experts._flashinfer_megamoe_has_shared_expert = True
+    moe._flashinfer_megamoe_fused_shared = True
+
+    # Release redundant standalone shared-expert weights now copied into CAKE.
+    gate_up.weight.data = gate_up.weight.data.new_empty(0)
+    down.weight.data = down.weight.data.new_empty(0)
+    if hasattr(gate_up, "weight_scale_mxfp8") and gate_up.weight_scale_mxfp8 is not None:
+        gate_up.weight_scale_mxfp8 = None
+    if hasattr(down, "weight_scale_mxfp8") and down.weight_scale_mxfp8 is not None:
+        down.weight_scale_mxfp8 = None
+    return True
+
+
+@contextmanager
+def sm120_cake_eplb_rebalance_context(
+    model: torch.nn.Module, update_layer_ids: list[int]
+) -> Generator[dict[int, list[torch.Tensor]], None, None]:
+    """Expose per-expert CAKE scale slices for EPLB P2P migration and repack in-place.
+
+    CAKE stores ``w1_sfb`` and ``w2_sfb`` in ``scale_vector_layout`` with an
+    appended shared-expert segment. Before EPLB migrates experts across ranks,
+    unpack the ``[L, K//128, N]`` routed slices so ``ExpertLocationUpdater``
+    moves them alongside ``w13_weight`` and ``w2_weight``; afterwards re-pack
+    them in-place so existing TMA descriptors keep pointing to the exact same
+    device addresses.
+    """
+    base_weights = model.routed_experts_weights_of_layer
+    layers_seq = getattr(getattr(model, "model", None), "layers", None)
+    if layers_seq is None or not _uses_sm120_cake():
+        yield base_weights
+        return
+
+    unpacked: dict[int, tuple[Any, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    augmented = dict(base_weights)
+
+    from flashinfer.moe_ep.backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cake.cake_weights import (
+        scale_vector_layout,
+        scale_vector_layout_inverse,
+    )
+
+    for layer_id in update_layer_ids:
+        if layer_id not in base_weights or layer_id >= len(layers_seq):
+            continue
+        mlp = getattr(layers_seq[layer_id], "mlp", None)
+        experts = getattr(mlp, "experts", None)
+        tw = getattr(experts, "_flashinfer_megamoe_cake_weights", None)
+        if tw is None:
+            continue
+        L, H, I = tw.local_experts, tw.hidden_size, tw.intermediate_size
+        w1_words = H // 128
+        w2_words = I // 128
+        w1_packed = scale_vector_layout_inverse(tw.w1_sfb, columns=2 * I)
+        w2_packed = scale_vector_layout_inverse(tw.w2_sfb, columns=H)
+        w1_routed = w1_packed[: L * w1_words].reshape(L, w1_words, 2 * I).contiguous()
+        w1_shared = w1_packed[L * w1_words :].contiguous()
+        w2_routed = w2_packed[: L * w2_words].reshape(L, w2_words, H).contiguous()
+        w2_shared = w2_packed[L * w2_words :].contiguous()
+        unpacked[layer_id] = (tw, w1_routed, w1_shared, w2_routed, w2_shared)
+        augmented[layer_id] = [*base_weights[layer_id], w1_routed, w2_routed]
+
+    try:
+        yield augmented
+    finally:
+        for tw, w1_routed, w1_shared, w2_routed, w2_shared in unpacked.values():
+            L, H, I = tw.local_experts, tw.hidden_size, tw.intermediate_size
+            new_w1_sfb = scale_vector_layout(
+                torch.cat([w1_routed.reshape(L * (H // 128), 2 * I), w1_shared], dim=0)
+            )
+            new_w2_sfb = scale_vector_layout(
+                torch.cat([w2_routed.reshape(L * (I // 128), H), w2_shared], dim=0)
+            )
+            tw.w1_sfb.copy_(new_w1_sfb)
+            tw.w2_sfb.copy_(new_w2_sfb)
 
 
 def prepare_fp4_moe_weights_for_flashinfer_megamoe(
@@ -802,14 +1032,26 @@ def run_flashinfer_megamoe(
         fc2_alpha=quant_info.fc2_alpha,
         fc1_norm_const=quant_info.fc1_norm_const,
     )
-    with _capture_safe_ue8m0_pack():
-        assert quant_info.mega_forward is not None
-        y = quant_info.mega_forward(mega, t)
-
-    if quant_info.apply_routed_scaling_factor:
-        rsf = runner_config.routed_scaling_factor
-        if rsf is not None and rsf != 1.0:
-            y.mul_(rsf)
+    # On SM120 CAKE, fold routed_scaling_factor into topk_weights during staging
+    # (zero extra kernel launch and required for in-kernel FP8 shared expert so
+    # the shared expert output is NOT scaled by routed_scaling_factor).
+    if quant_info.mega_forward is _forward_megamoe_bucketed:
+        rsf = (
+            float(runner_config.routed_scaling_factor)
+            if quant_info.apply_routed_scaling_factor
+            and runner_config.routed_scaling_factor is not None
+            else 1.0
+        )
+        with _capture_safe_ue8m0_pack():
+            y = _forward_megamoe_bucketed(mega, t, routed_scaling_factor=rsf)
+    else:
+        with _capture_safe_ue8m0_pack():
+            assert quant_info.mega_forward is not None
+            y = quant_info.mega_forward(mega, t)
+        if quant_info.apply_routed_scaling_factor:
+            rsf = runner_config.routed_scaling_factor
+            if rsf is not None and rsf != 1.0:
+                y.mul_(rsf)
 
     return StandardCombineInput(hidden_states=y)
 

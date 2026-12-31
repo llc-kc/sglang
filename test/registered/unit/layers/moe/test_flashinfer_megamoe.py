@@ -216,6 +216,8 @@ def test_adapter_keeps_router_ids_int32(monkeypatch):
     module = _load_megamoe_module(monkeypatch)
 
     class FakeMoEEpTensors:
+        scales = None
+
         def __init__(self, **kwargs):
             self.__dict__.update(kwargs)
 
@@ -265,6 +267,8 @@ def test_adapter_requests_workspace_output_view(monkeypatch, supports_output_vie
     module = _load_megamoe_module(monkeypatch)
 
     class FakeMoEEpTensors:
+        scales = None
+
         def __init__(self, **kwargs):
             self.__dict__.update(kwargs)
 
@@ -450,6 +454,95 @@ def test_nvfp4_reload_preserves_layer_and_prepared_weight_storage(
         assert layer._flashinfer_megamoe_layer is mega
         assert layer._flashinfer_megamoe_forward is forward
         assert layer._flashinfer_megamoe_input_norm_const == 1.0
+
+
+def test_sm120_cake_folds_routed_scaling_factor_without_post_mul(monkeypatch):
+    module = _load_megamoe_module(monkeypatch)
+
+    class FakeMoEEpTensors:
+        scales = None
+
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+        @property
+        def num_tokens(self):
+            return self.hidden_states.shape[0]
+
+    fake_moe_ep = types.ModuleType("flashinfer.moe_ep")
+    fake_moe_ep.MoEEpTensors = FakeMoEEpTensors
+    fake_flashinfer = types.ModuleType("flashinfer")
+    fake_flashinfer.moe_ep = fake_moe_ep
+    monkeypatch.setitem(sys.modules, "flashinfer", fake_flashinfer)
+    monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", fake_moe_ep)
+
+    runtime_context = sys.modules["sglang.srt.runtime_context"]
+    runtime_context.get_parallel = lambda: types.SimpleNamespace(
+        attn_cp_size=4, tp_size=4
+    )
+
+    staged_calls = []
+
+    def fake_fused_stage(
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        *,
+        x_fp8_out,
+        x_sf_out,
+        topk_idx_out,
+        topk_weights_out,
+        routed_scaling_factor=1.0,
+    ):
+        staged_calls.append(routed_scaling_factor)
+        return hidden_states.shape[0]
+
+    fake_staging_mod = types.ModuleType("sglang.kernels.ops.moe.cake_sm120_staging")
+    fake_staging_mod.cake_sm120_fused_stage = fake_fused_stage
+    monkeypatch.setitem(
+        sys.modules, "sglang.kernels.ops.moe.cake_sm120_staging", fake_staging_mod
+    )
+
+    output = torch.ones((4, 8), dtype=torch.bfloat16)
+    ws = types.SimpleNamespace(
+        max_rows=16,
+        inputs={
+            "x_fp8": torch.empty((16, 8), dtype=torch.uint8),
+            "x_sf": torch.empty((16, 1), dtype=torch.uint8),
+            "topk_idx": torch.empty((16, 2), dtype=torch.int64),
+            "topk_weights": torch.empty((16, 2), dtype=torch.float32),
+        },
+        staged_rows=0,
+        staged_bound=0,
+    )
+    mega = types.SimpleNamespace(
+        _staged_workspace=ws,
+        _staged_kernel=object(),
+        _staged_transformed=object(),
+        compute_staged=lambda output=None: output if output is not None else out_ref,
+    )
+    out_ref = output.clone()
+
+    dispatch_output = types.SimpleNamespace(
+        hidden_states=torch.randn((4, 8), dtype=torch.bfloat16),
+        topk_output=types.SimpleNamespace(
+            topk_ids=torch.zeros((4, 2), dtype=torch.int32),
+            topk_weights=torch.ones((4, 2), dtype=torch.float32),
+        ),
+    )
+    quant_info = module.FlashInferMegaMoeQuantInfo(
+        mega=mega,
+        mega_forward=module._forward_megamoe_bucketed,
+        apply_routed_scaling_factor=True,
+    )
+    runner_config = types.SimpleNamespace(routed_scaling_factor=1.5)
+
+    result = module.run_flashinfer_megamoe(dispatch_output, quant_info, runner_config)
+    assert staged_calls == [1.5]
+    assert ws.staged_rows == 4
+    assert ws.staged_bound == 4
+    # Output must NOT be multiplied by 1.5 a second time (preserves unscaled shared expert).
+    torch.testing.assert_close(result.hidden_states, torch.ones((4, 8), dtype=torch.bfloat16))
 
 
 if __name__ == "__main__":

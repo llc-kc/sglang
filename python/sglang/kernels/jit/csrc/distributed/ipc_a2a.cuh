@@ -130,4 +130,47 @@ inline void wait_peers(
       static_cast<unsigned long long>(budget_ns));
 }
 
+__global__ void write_signal_kernel(uint32_t* remote_flag, uint32_t value) {
+  __threadfence_system();
+  asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(remote_flag), "r"(value) : "memory");
+}
+
+__global__ void wait_peers_u32_kernel(
+    const uint32_t* local_flags, int world_size, int self_rank, uint32_t target_value, unsigned long long budget_ns) {
+  int peer = threadIdx.x;
+  if (peer < world_size && peer != self_rank) {
+    const uint32_t* ptr = local_flags + peer;
+    const unsigned long long start = now_ns();
+    uint32_t val = 0;
+    do {
+      asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+      if (budget_ns > 0 && now_ns() - start > budget_ns) {
+        asm volatile("trap;");
+      }
+    } while (static_cast<int32_t>(val - target_value) < 0);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence_system();
+  }
+}
+
+inline void write_signal(int64_t remote_flag, int64_t value, int64_t stream_ptr) {
+  using namespace host;
+  LaunchKernel(1, 1, reinterpret_cast<cudaStream_t>(stream_ptr))(
+      write_signal_kernel, reinterpret_cast<uint32_t*>(remote_flag), static_cast<uint32_t>(value));
+}
+
+inline void wait_peers_u32(
+    int64_t local_flags, int64_t world_size, int64_t self_rank, int64_t target_value, int64_t budget_ns, int64_t stream_ptr) {
+  using namespace host;
+  LaunchKernel(1, 32, reinterpret_cast<cudaStream_t>(stream_ptr))(
+      wait_peers_u32_kernel,
+      reinterpret_cast<const uint32_t*>(local_flags),
+      static_cast<int>(world_size),
+      static_cast<int>(self_rank),
+      static_cast<uint32_t>(target_value),
+      static_cast<unsigned long long>(budget_ns));
+}
+
 }  // namespace sglang::ipc_a2a

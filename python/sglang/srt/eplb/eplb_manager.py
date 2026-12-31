@@ -531,14 +531,19 @@ def update_expert_location_with_recovery(
     ep_dispatch_algorithm: str,
     init_lplb_solvers_callable,
 ):
-    p2p_missing_logical_experts = expert_location_updater.update(
-        model.routed_experts_weights_of_layer,
-        new_expert_location_metadata,
-        update_layer_ids=update_layer_ids,
-        nnodes=get_parallel().nnodes,
-        rank=tp_rank,
-        use_flat_topology=use_flat_topology,
+    from sglang.srt.layers.moe.flashinfer_megamoe import (
+        sm120_cake_eplb_rebalance_context,
     )
+
+    with sm120_cake_eplb_rebalance_context(model, update_layer_ids) as weights_by_layer:
+        p2p_missing_logical_experts = expert_location_updater.update(
+            weights_by_layer,
+            new_expert_location_metadata,
+            update_layer_ids=update_layer_ids,
+            nnodes=get_parallel().nnodes,
+            rank=tp_rank,
+            use_flat_topology=use_flat_topology,
+        )
 
     reload_missing_expert_weights(
         p2p_missing_logical_experts,

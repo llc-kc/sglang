@@ -1529,6 +1529,16 @@ class Envs:
     # Peer transport table of the SM120 MegaMOE kernel (FlashInfer cake config);
     # the default needs a GIN-capable NIC only between GPUs without a peer path.
     SGLANG_FLASHINFER_MEGAMOE_SM120_TRANSPORT_TABLE = EnvStr("lsa_where_reachable")
+    # Fuse a single FP8 MXFP8-compatible shared expert directly inside the SM120
+    # CAKE MegaMoE kernel (-DMOE_SHARED_EXPERT=1 / shared_expert="fp8_in_kernel").
+    SGLANG_FLASHINFER_MEGAMOE_SM120_FUSE_SHARED_EXPERT = EnvBool(True)
+    # Number of microbatches for the SM120 hardware-DMA P2P TBO MoE backend
+    # (--moe-a2a-backend sm120_dma_tbo). 0 selects automatically (1 for <=2560
+    # local tokens, 2 for larger batches).
+    SGLANG_SM120_DMA_TBO_NUM_MICROBATCHES = EnvInt(0)
+    # Combine wire dtype for the SM120 hardware-DMA P2P TBO MoE backend
+    # ("mxfp8" halves remote combine PCIe traffic; "bf16" is exact).
+    SGLANG_SM120_DMA_TBO_COMBINE_DTYPE = EnvStr("mxfp8")
     # Enable per-token FP32 activation scaling for serialized ModelOpt FP4 with
     # FlashInfer TRT-LLM or CuTe DSL v2 MoE.
     SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION = EnvBool(False)

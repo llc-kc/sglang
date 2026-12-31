@@ -389,3 +389,25 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
         )
     )
 del _name
+
+_register_op(
+    "moe.cake_sm120_fused_stage",
+    KernelBackend.TRITON,
+    module="cake_sm120_staging",
+    capabilities=CUDA_SM12X,
+)
+for _dma_op in (
+    "sm120_dma_tbo_quant_once",
+    "sm120_dma_tbo_dedup_plan",
+    "sm120_dma_tbo_pack_dispatch",
+    "sm120_dma_tbo_unpack_swizzle",
+    "sm120_dma_tbo_quant_pack_combine",
+    "sm120_dma_tbo_reduce",
+):
+    _register_op(
+        f"moe.{_dma_op}",
+        KernelBackend.TRITON,
+        module="sm120_dma_tbo",
+        capabilities=CUDA_SM12X,
+    )
+del _dma_op

@@ -1010,6 +1010,7 @@ class ExecMoe(msgspec.Struct):
             "ascend_ops",
             "pplx",
             "flashinfer_megamoe",
+            "sm120_dma_tbo",
         ]
         | None,
         Arg(
@@ -1029,6 +1030,7 @@ class ExecMoe(msgspec.Struct):
                 "pplx",
                 "ascend_ops",
                 "flashinfer_megamoe",
+                "sm120_dma_tbo",
             ],
             resolvable=True,
             fallback="none",
