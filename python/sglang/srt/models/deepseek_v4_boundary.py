@@ -216,6 +216,18 @@ class HcReadCall(HcRead):
         if layer.boundary_pre_from_prev:
             if not isinstance(residual, mhc.HcState):
                 residual = mhc.HcState(residual)
+            hc = layer.attn_hc if self.attention else layer.ffn_hc
+            if (
+                self.attention
+                and layer.boundary_mhc_fusions
+                and mhc.can_use_mega_closed_seam(hc)
+            ):
+                residual = mhc.mega_closed_seam(
+                    hc,
+                    residual,
+                    extend=mhc.is_local_extend(self.batch),
+                    accepts_mxfp8=layer.self_attn.accepts_mxfp8_swizzled_input(),
+                )
             streams = residual.residual
             stream = (
                 layer.hc_stats_stream
@@ -235,7 +247,6 @@ class HcReadCall(HcRead):
                 if self.attention and layer.self_attn.accepts_mxfp8_swizzled_input()
                 else None
             )
-            hc = layer.attn_hc if self.attention else layer.ffn_hc
             x = mhc.combine(hc, residual, quantized)
             stats = residual.stats
             residual.release()

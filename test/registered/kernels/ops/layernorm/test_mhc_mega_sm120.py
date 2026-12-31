@@ -139,7 +139,8 @@ def test_mhc_post_combine_norm_prefill_relaxed_rows():
 
 @pytest.mark.parametrize("num_tokens", [1, 17, 256, 2049])
 @pytest.mark.parametrize("has_pre", [False, True])
-def test_mhc_mega_closed_seam_sm120(num_tokens: int, has_pre: bool):
+@pytest.mark.parametrize("quant", [False, True])
+def test_mhc_mega_closed_seam_sm120(num_tokens: int, has_pre: bool, quant: bool):
     from sglang.kernels.ops.layernorm.mhc_mega_sm120 import mhc_mega_closed_seam_sm120
 
     torch.manual_seed(123 + num_tokens + int(has_pre))
@@ -169,9 +170,20 @@ def test_mhc_mega_closed_seam_sm120(num_tokens: int, has_pre: bool):
         m = m / m.sum(dim=-2, keepdim=True).clamp_min(HC_EPS)
 
     norm_out, (np_, npo, ncb), y_fp8, y_sf = mhc_mega_closed_seam_sm120(
-        res, pre, fn, scale, base, weight, RMS_EPS, HC_EPS, NORM_EPS, SINKHORN_ITERS
+        res, pre, fn, scale, base, weight, RMS_EPS, HC_EPS, NORM_EPS, SINKHORN_ITERS,
+        quant=quant,
     )
-    assert y_fp8 is None and y_sf is None
+    if quant:
+        assert y_fp8 is not None and y_sf is not None
+        from flashinfer.fp8_quantization import mxfp8_quantize
+
+        ref_q, ref_sf = mxfp8_quantize(
+            norm_out, is_sf_swizzled_layout=True, alignment=32
+        )
+        assert (y_sf == ref_sf.view(-1)).all()
+        assert (y_fp8.view(torch.uint8) == ref_q.view(torch.uint8)).all()
+    else:
+        assert y_fp8 is None and y_sf is None
     cos = torch.nn.functional.cosine_similarity(
         norm_out.float().flatten(), ref_norm.float().flatten(), dim=0
     ).item()
@@ -182,15 +194,18 @@ def test_mhc_mega_closed_seam_sm120(num_tokens: int, has_pre: bool):
     torch.testing.assert_close(ncb, m, atol=2e-3, rtol=2e-3)
 
 
-def test_post_fusion_dispatch_sm120_dp2():
-    """Verify _post_fusion uses mhc_mega_sm120 when MEGA_MHC_PREFILL=1 and prefill kernel when off, even with attn_dp_size=2."""
+@pytest.mark.parametrize("cp_prefill", [False, True])
+def test_post_fusion_dispatch_sm120(cp_prefill: bool):
+    """Verify _post_fusion and mega_closed_seam use mhc_mega_sm120 under DP>1 and CP prefill."""
     from sglang.srt.environ import envs
     from sglang.srt.models import deepseek_v4_mhc as model_mhc
     from sglang.srt.runtime_context import override_platform
 
     dev = "cuda"
     T = 2049
-    cfg = model_mhc.HcConfig(HC_MULT, SINKHORN_ITERS, HC_EPS, RMS_EPS, HIDDEN, True, False)
+    cfg = model_mhc.HcConfig(
+        HC_MULT, SINKHORN_ITERS, HC_EPS, RMS_EPS, HIDDEN, True, cp_prefill
+    )
     w = torch.ones(HIDDEN, dtype=torch.bfloat16, device=dev)
     norm = SimpleNamespace(
         weight=w,
@@ -210,7 +225,7 @@ def test_post_fusion_dispatch_sm120_dp2():
     comb = torch.rand(T, HC_MULT, HC_MULT, dtype=torch.float32, device=dev)
     boundary = model_mhc.make_boundary(norm, accepts_mxfp8=True, hc=hc, extend=True)
 
-    fake_parallel = SimpleNamespace(attn_dp_size=2)
+    fake_parallel = SimpleNamespace(attn_dp_size=2 if not cp_prefill else 1)
     fake_forward = SimpleNamespace(sp_active=False, is_extend_in_batch=True)
 
     with (
@@ -222,6 +237,13 @@ def test_post_fusion_dispatch_sm120_dp2():
             st = model_mhc._post_fusion(hc, x, res, (pre, post, comb), boundary)
             assert st.stats is not None
             assert isinstance(st.input, model_mhc.HcQuantized)
+
+            assert model_mhc.can_use_mega_closed_seam(hc)
+            closed = model_mhc.mega_closed_seam(
+                hc, model_mhc.HcState(res, pre), extend=True, accepts_mxfp8=True
+            )
+            assert closed.stats is not None
+            assert isinstance(closed.input, model_mhc.HcQuantized)
 
         with envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.override(False):
             st_prefill = model_mhc._post_fusion(hc, x, res, (pre, post, comb), boundary)

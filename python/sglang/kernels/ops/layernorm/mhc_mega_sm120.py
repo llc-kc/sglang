@@ -19,7 +19,7 @@ from sglang.kernels.jit.utils import (
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
-_DEFAULT_CTAS_PER_SM = 0
+_DEFAULT_CTAS_PER_SM = 2
 
 
 @cache_once
@@ -125,6 +125,11 @@ def mhc_mega_sm120(
     Returns ``(updated_residual, normalized_bf16, (next_pre, next_post, next_comb),
     y_fp8, y_sf)``. ``y_fp8`` and ``y_sf`` are ``None`` unless ``quant=True``.
     """
+    x = x.contiguous()
+    residual = residual.contiguous()
+    pre = pre.contiguous()
+    post = post.contiguous()
+    comb = comb.contiguous()
     rows = x.shape[0]
     hc = residual.shape[1]
     updated = torch.empty_like(residual)
@@ -239,6 +244,9 @@ def mhc_mega_closed_seam_sm120(
     Optional[torch.Tensor],
 ]:
     """Run fused SM120 no-post Mega-mHC at a closed seam (layer 0 or Engram)."""
+    residual = residual.contiguous()
+    if pre is not None:
+        pre = pre.contiguous()
     rows, hc, hidden = residual.shape
     normalized = torch.empty((rows, hidden), device=residual.device, dtype=residual.dtype)
     next_pre = torch.empty((rows, hc), device=residual.device, dtype=torch.float32)

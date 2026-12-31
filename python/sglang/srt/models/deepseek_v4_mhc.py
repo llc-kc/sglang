@@ -800,14 +800,20 @@ def _can_use_mega_mhc(cfg: HcConfig) -> bool:
     """Opt-in single-pass Mega-mHC prefill.
 
     SM100 keeps DeepGEMM. SM120 uses the single-pass JIT CUDA kernel
-    ``mhc_mega_sm120`` (hc_mult 4, hidden 5120). gfx950 DeepSeek-V4.1
+    ``mhc_mega_sm120`` (hc_mult 4, hidden 5120), which is strictly row-local
+    and supports context-parallel prefill. gfx950 DeepSeek-V4.1
     (hc_mult 4, hidden 5120) uses aiter ``flydsl_mega_mhc`` and must not also
-    take the fused HIP boundary. Context-parallel prefill is unsupported.
+    take the fused HIP boundary.
     """
-    if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get() or cfg.cp_prefill:
+    if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get():
         return False
     if _is_hip:
-        return _is_gfx95_supported and cfg.mult == 4 and cfg.hidden == 5120
+        return (
+            not cfg.cp_prefill
+            and _is_gfx95_supported
+            and cfg.mult == 4
+            and cfg.hidden == 5120
+        )
     if get_platform().is_sm120:
         return (
             cfg.pre_from_prev
@@ -815,7 +821,7 @@ def _can_use_mega_mhc(cfg: HcConfig) -> bool:
             and cfg.hidden == 5120
             and not is_batch_invariant_mode_enabled()
         )
-    return get_platform().is_sm100
+    return not cfg.cp_prefill and get_platform().is_sm100
 
 
 def _run_flydsl_mega_mhc(
@@ -881,7 +887,13 @@ def can_use_mega_closed_seam(hc: HcSubLayer) -> bool:
     )
 
 
-def mega_closed_seam(hc: HcSubLayer, state: HcState, extend: bool) -> HcState:
+def mega_closed_seam(
+    hc: HcSubLayer,
+    state: HcState,
+    extend: bool,
+    *,
+    accepts_mxfp8: bool = False,
+) -> HcState:
     """At a closed seam (the first layer, an Engram layer) of a prefill step, one no-post
     Mega-mHC launch runs the combine, norm and triplet. Consumes ``state``, as `combine`
     would."""
@@ -898,7 +910,8 @@ def mega_closed_seam(hc: HcSubLayer, state: HcState, extend: bool) -> HcState:
             mhc_mega_closed_seam_sm120,
         )
 
-        normalized, stats, _, _ = mhc_mega_closed_seam_sm120(
+        quant = accepts_mxfp8 and fused_mxfp8_rows(state.residual.shape[0])
+        normalized, stats, y_fp8, y_sf = mhc_mega_closed_seam_sm120(
             state.residual,
             state.pre,
             hc.fn,
@@ -909,8 +922,14 @@ def mega_closed_seam(hc: HcSubLayer, state: HcState, extend: bool) -> HcState:
             hc.cfg.eps,
             hc.norm.variance_epsilon,
             hc.cfg.sinkhorn_iters,
+            quant=quant,
         )
-        opened = HcState(state.residual, state.pre, HcNormed(normalized), stats)
+        pre_out = (
+            HcQuantized(normalized, Mxfp8SwizzledInput(y_fp8, y_sf))
+            if quant
+            else HcNormed(normalized)
+        )
+        opened = HcState(state.residual, state.pre, pre_out, stats)
         state.release()
         return opened
     # The first layer has no pre: identity pre takes stream 0, as `_combine` does.
@@ -930,7 +949,7 @@ def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
         and cfg.pre_from_prev
         and cfg.mult == 4
         and cfg.hidden == 5120
-        and not cfg.cp_prefill
+        and (get_platform().is_sm120 or not cfg.cp_prefill)
         and not is_batch_invariant_mode_enabled()
     )
 
@@ -1055,7 +1074,7 @@ def _post_fusion(
         and DECODE_POST_COMBINE_MAX_ROWS < y.shape[0] <= 65536
         and cfg.hidden == 5120
         and cfg.mult == 4
-        and not cfg.cp_prefill
+        and (get_platform().is_sm120 or not cfg.cp_prefill)
     ):
         from sglang.kernels.ops.layernorm.mhc_post_combine_norm_prefill import (
             mhc_post_combine_norm_prefill,
