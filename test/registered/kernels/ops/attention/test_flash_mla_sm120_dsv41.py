@@ -73,11 +73,11 @@ def _reference(q, caches, sink):
     return out.nan_to_num(0.0)
 
 
+@pytest.mark.parametrize("heads", [8, 64])
 @pytest.mark.parametrize("tokens", [6, 64, 160])
 @pytest.mark.parametrize("extra", ["none", "c1", "c2"])
-def test_v41_records_match_dequantized_attention(tokens, extra):
+def test_v41_records_match_dequantized_attention(heads, tokens, extra):
     torch.manual_seed(0)
-    heads = 8
     swa_buf, swa = _pool(KVLayout.V41, 32, PAGE)
     q = torch.randn(tokens, heads, 512, device="cuda").to(torch.bfloat16)
     sink = torch.randn(heads, device="cuda")

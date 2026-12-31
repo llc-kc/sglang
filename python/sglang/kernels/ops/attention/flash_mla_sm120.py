@@ -312,6 +312,33 @@ def flashinfer_supports_dsv41_kv() -> bool:
     )
 
 
+@lru_cache(maxsize=1)
+def _flashinfer_cake_dsv41_mixed_caps() -> Tuple[bool, FrozenSet[int], int]:
+    """Read FlashInfer's SM120 Cake DeepSeek-V4.1 mixed-cache capabilities once."""
+    try:
+        from flashinfer.jit.cake_sparse_mla_sm120_dsv41_mixed import (
+            cake_sparse_mla_sm120_dsv41_mixed_available,
+        )
+        from flashinfer.mla._sparse_mla_sm120.cake_dsv41_mixed import (
+            cake_sparse_mla_sm120_dsv41_mixed_decode,
+            kernel_geometry,
+        )
+    except (AttributeError, ImportError):
+        return False, frozenset(), 0
+
+    if not cake_sparse_mla_sm120_dsv41_mixed_available():
+        return False, frozenset(), 0
+    _ = cake_sparse_mla_sm120_dsv41_mixed_decode
+    geom = kernel_geometry()
+    return True, frozenset(geom.head_counts), int(geom.max_chunks_per_block)
+
+
+@lru_cache(maxsize=16)
+def _sm120_device_sm_info(device_index: int) -> Tuple[int, bool]:
+    props = torch.cuda.get_device_properties(device_index)
+    return int(props.multi_processor_count), (props.major, props.minor) == (12, 1)
+
+
 def _flashinfer_dsv41_scale_format(kv_layout: KVLayout) -> str:
     return "ue8m0_g32_inline" if kv_layout.is_interleaved else "ue8m0_g32"
 
@@ -347,6 +374,13 @@ def _flash_mla_flashinfer_dsv41(
     q2 = q.squeeze(1) if q.ndim == 4 else q
     num_tokens, num_heads, _ = q2.shape
     dev = q2.device
+    if num_tokens == 0:
+        return (
+            torch.empty(
+                (0, 1, num_heads, head_dim_v), dtype=torch.bfloat16, device=dev
+            ),
+            None,
+        )
     idx = indices.squeeze(1) if indices.dim() == 3 else indices
     kv_u8 = k_cache.view(torch.uint8) if k_cache.dtype != torch.uint8 else k_cache
     extra_idx = None
@@ -360,6 +394,110 @@ def _flash_mla_flashinfer_dsv41(
         extra_idx = (
             extra_indices.squeeze(1) if extra_indices.dim() == 3 else extra_indices
         )
+    extra_fp4 = extra_kv_layout is not None and extra_kv_layout.is_fp4
+
+    # FlashInfer's generic paged attention rejects extra_fp4=True from its fast
+    # cute_prefill path and falls back to single-group BF16 QK (PREFILL_SG).
+    # Dispatch V41 main cache (with no extra cache or V41_FP4 extra cache) to
+    # FlashInfer's native SM120 Cake mixed-cache kernel (BF16 compute precision,
+    # zero extra memory, ~3.2-3.4x faster on dual cache and 1.05-1.30x on SWA-only).
+    cake_extra_ok = (extra_kv_u8 is None and extra_idx is None) or (
+        extra_fp4
+        and extra_kv_layout is KVLayout.V41_FP4
+        and extra_kv_u8 is not None
+        and extra_idx is not None
+        and extra_idx.shape[-1] >= 1
+    )
+    if (
+        kv_layout is KVLayout.V41
+        and cake_extra_ok
+        and head_dim_v == 512
+        and q2.shape[-1] == 512
+        and q2.dtype == torch.bfloat16
+        and idx.shape[-1] >= 1
+    ):
+        cake_avail, cake_heads, cake_max_cpb = _flashinfer_cake_dsv41_mixed_caps()
+        if cake_avail and num_heads in cake_heads:
+            from flashinfer.mla._sparse_mla_sm120.cake_dsv41_mixed import (
+                cake_sparse_mla_sm120_dsv41_mixed_decode,
+                cake_sparse_mla_sm120_dsv41_mixed_num_chunks,
+                cake_sparse_mla_sm120_dsv41_mixed_plan_head_tiles,
+                cake_sparse_mla_sm120_dsv41_mixed_plan_splits,
+            )
+
+            q2_contig = q2.contiguous()
+            output = torch.empty(
+                num_tokens, num_heads, head_dim_v, dtype=torch.bfloat16, device=dev
+            )
+            out_lse = torch.empty(
+                num_tokens, num_heads, dtype=torch.float32, device=dev
+            )
+            extra_topk = extra_idx.shape[-1] if extra_idx is not None else 0
+            chunks = cake_sparse_mla_sm120_dsv41_mixed_num_chunks(
+                idx.shape[-1], extra_topk
+            )
+            if num_tokens > _FI_DECODE_MAX_TOKENS and chunks <= cake_max_cpb:
+                num_splits = 1
+                mid_out = mid_lse = None
+            else:
+                num_sms, unified_memory = _sm120_device_sm_info(
+                    dev.index if dev.index is not None else torch.cuda.current_device()
+                )
+                head_tiles = cake_sparse_mla_sm120_dsv41_mixed_plan_head_tiles(
+                    num_tokens=num_tokens,
+                    num_heads=num_heads,
+                    topk=idx.shape[-1],
+                    extra_topk=extra_topk,
+                    num_sms=num_sms,
+                )
+                num_splits, _ = cake_sparse_mla_sm120_dsv41_mixed_plan_splits(
+                    num_tokens=num_tokens,
+                    num_heads=num_heads,
+                    topk=idx.shape[-1],
+                    extra_topk=extra_topk,
+                    num_sms=num_sms,
+                    head_tiles=head_tiles,
+                    unified_memory=unified_memory,
+                    ragged=(
+                        topk_length is not None or extra_topk_length is not None
+                    ),
+                )
+                if num_splits > 1:
+                    mid_out = torch.empty(
+                        num_tokens,
+                        num_heads,
+                        num_splits,
+                        head_dim_v,
+                        dtype=torch.bfloat16,
+                        device=dev,
+                    )
+                    mid_lse = torch.empty(
+                        num_tokens,
+                        num_heads,
+                        num_splits,
+                        dtype=torch.float32,
+                        device=dev,
+                    )
+                else:
+                    mid_out = mid_lse = None
+            cake_sparse_mla_sm120_dsv41_mixed_decode(
+                q2_contig,
+                kv_u8,
+                idx,
+                output,
+                out_lse,
+                float(softmax_scale),
+                topk_length=topk_length,
+                attn_sink=attn_sink,
+                extra_kv_cache=extra_kv_u8,
+                extra_indices=extra_idx,
+                extra_topk_length=extra_topk_length,
+                mid_out=mid_out,
+                mid_lse=mid_lse,
+                num_splits=num_splits,
+            )
+            return (output.unsqueeze(1), None)
+
     output = torch.empty(
         num_tokens, num_heads, head_dim_v, dtype=torch.bfloat16, device=dev
     )
@@ -399,7 +537,7 @@ def _flash_mla_flashinfer_dsv41(
         extra_topk_length=extra_topk_length,
         mid_out=mid_out,
         mid_lse=mid_lse,
-        extra_fp4=extra_kv_layout is not None and extra_kv_layout.is_fp4,
+        extra_fp4=extra_fp4,
     )
     return (output.unsqueeze(1), None)
 
