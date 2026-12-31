@@ -1118,22 +1118,32 @@ def can_serve_block_fp8_as_mxfp8(
     return not resolve_block_fp8_mxfp8_backend().is_unsupported()
 
 
-def _b12x_or_cutlass_mxfp8_linear(input, weight, *args, **kwargs):
-    # SM12x: b12x has small-M tiles and beats CUTLASS at every M, but needs
-    # K % 128 == 0.
-    backend = "b12x" if weight.shape[1] % 128 == 0 else "cutlass"
+def _sm120_mxfp8_linear(input, weight, *args, pin_tactic: bool = True, **kwargs):
+    # SM12x: cuDNN reaches ~840 TFLOPS on large compute-bound prefill GEMMs
+    # (M >= 4096, N >= 1792, K >= 5120), while tuned CUTLASS beats both b12x
+    # and cuDNN at smaller M and narrow-K shapes without cuDNN's ~115 us host
+    # dispatch overhead.
+    num_tokens = input.numel() // input.shape[-1]
+    n, k = weight.shape
+    if (
+        not pin_tactic
+        and num_tokens >= 4096
+        and n >= 1792
+        and k >= 5120
+        and _raw_flashinfer_mm_mxfp8.is_backend_supported("cudnn", get_device_sm())
+    ):
+        backend = "cudnn"
+    else:
+        backend = "cutlass"
     return flashinfer_mxfp8_blockscaled_linear(
-        input, weight, *args, backend=backend, pin_tactic=True, **kwargs
+        input, weight, *args, backend=backend, pin_tactic=pin_tactic, **kwargs
     )
 
 
 def dispatch_block_fp8_mxfp8_linear(backend: Mxfp8DenseGemmBackend) -> Callable:
     """The MXFP8 linear for a block-fp8 weight served as MXFP8."""
-    if (
-        backend.is_flashinfer_cutlass()
-        and _raw_flashinfer_mm_mxfp8.is_backend_supported("b12x", get_device_sm())
-    ):
-        return _b12x_or_cutlass_mxfp8_linear
+    if backend.is_flashinfer_cutlass() and get_platform().is_sm120:
+        return _sm120_mxfp8_linear
     if backend.is_flashinfer_cutlass():
         return partial(
             flashinfer_mxfp8_blockscaled_linear, backend="cutlass", pin_tactic=True
@@ -1214,6 +1224,8 @@ def dispatch_w8a8_mxfp8_linear() -> Callable:
     elif backend.is_flashinfer_trtllm():
         return partial(flashinfer_mxfp8_blockscaled_linear, backend="trtllm")
     elif backend.is_flashinfer_cutlass():
+        if get_platform().is_sm120:
+            return partial(_sm120_mxfp8_linear, pin_tactic=False)
         return partial(flashinfer_mxfp8_blockscaled_linear, backend="cutlass")
     elif backend.is_flashinfer_cutedsl():
         return partial(flashinfer_mxfp8_blockscaled_linear, backend="cute-dsl")

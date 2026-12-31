@@ -544,10 +544,32 @@ def handle_model_specific_adjustments(server_args: Any):
         validate_deepseek_v41_encoder_only_prefill(server_args)
 
         if get_platform().is_sm120:
-            # FP8 wo_a stays opt-in on SM120: only recent DeepGEMM builds ship
-            # the SM120 kernels, and deep_gemm_wrapper.configurer validates them.
+            # FP8 wo_a stays opt-in on SM120 for DeepGEMM [128, 128] checkpoints,
+            # but defaults on for DeepSeek-V4.1 [32, 32] ue8m0 checkpoints when
+            # FlashInfer cuDNN bmm_mxfp8 is available (fused InvRoPE + MXFP8).
             if not envs.SGLANG_OPT_FP8_WO_A_GEMM.is_set():
-                envs.SGLANG_OPT_FP8_WO_A_GEMM.set(False)
+                qcfg = getattr(model_config.hf_config, "quantization_config", None)
+                is_block32_ue8m0 = (
+                    isinstance(qcfg, dict)
+                    and qcfg.get("quant_method") == "fp8"
+                    and qcfg.get("weight_block_size") == [32, 32]
+                    and qcfg.get("scale_fmt") == "ue8m0"
+                )
+                sm120_mxfp8_wo_a = False
+                if is_block32_ue8m0 and not cfg.enable_deterministic_inference:
+                    try:
+                        from flashinfer.gemm import bmm_mxfp8
+
+                        sm120_mxfp8_wo_a = bool(
+                            hasattr(bmm_mxfp8, "is_backend_supported")
+                            and bmm_mxfp8.is_backend_supported(
+                                "cudnn", get_platform().device_sm
+                            )
+                        )
+                    except Exception:
+                        sm120_mxfp8_wo_a = False
+                if not sm120_mxfp8_wo_a:
+                    envs.SGLANG_OPT_FP8_WO_A_GEMM.set(False)
             # The default top-k v2 path still requires unsupported resources.
             if not envs.SGLANG_OPT_USE_TOPK_V2.is_set():
                 envs.SGLANG_OPT_USE_TOPK_V2.set(False)

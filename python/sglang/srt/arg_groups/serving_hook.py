@@ -376,25 +376,39 @@ def handle_environment_variables(server_args: Any):
         raise ValueError(
             "--enable-dsa-fp4-indexer is not supported with --enable-unified-memory."
         )
-    # FP8 W_o GEMM needs DeepGEMM JIT. Enable exactly where the runtime can
-    # run it, mirroring the forward scale split: the default sm100 UE8M0
-    # path, or explicit opt-in on sm90 (FP32 scales) and sm120 (UE8M0).
-    # SM120 API compatibility is centralized in deep_gemm_wrapper.configurer.
+    # FP8 W_o GEMM needs DeepGEMM JIT on sm90/sm100, or FlashInfer cuDNN
+    # bmm_mxfp8 on sm120 (DeepSeek-V4.1 block-32 ue8m0). Enable where the
+    # runtime can run it, mirroring deepseek_v4.wo_a_fp8_gemm_enabled().
     if get_platform().is_cuda and envs.SGLANG_OPT_FP8_WO_A_GEMM.get():
         from sglang.srt.layers import deep_gemm_wrapper
 
         sm = get_platform().device_sm
         explicit = envs.SGLANG_OPT_FP8_WO_A_GEMM.is_set()
-        supported = deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 or (
-            deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-            and get_platform().is_sm90
-            and explicit
+        sm120_mxfp8_wo_a = False
+        if get_platform().is_sm120:
+            try:
+                from flashinfer.gemm import bmm_mxfp8
+
+                sm120_mxfp8_wo_a = bool(
+                    hasattr(bmm_mxfp8, "is_backend_supported")
+                    and bmm_mxfp8.is_backend_supported("cudnn", sm)
+                )
+            except Exception:
+                sm120_mxfp8_wo_a = False
+        supported = (
+            deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            or sm120_mxfp8_wo_a
+            or (
+                deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+                and get_platform().is_sm90
+                and explicit
+            )
         )
         if not supported and explicit:
             logger.warning(
                 "Disabling SGLANG_OPT_FP8_WO_A_GEMM: requires DeepGEMM JIT "
-                "and a compatible sm100/sm120 build, or explicit opt-in on sm90; "
-                "detected sm%d.",
+                "and a compatible sm100/sm120 build, FlashInfer cuDNN bmm_mxfp8 "
+                "on sm120, or explicit opt-in on sm90; detected sm%d.",
                 sm,
             )
         if not supported:

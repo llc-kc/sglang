@@ -313,15 +313,54 @@ _FP8_WO_A_GEMM = envs.SGLANG_OPT_FP8_WO_A_GEMM.get()
 _FP8_WO_A_UE8M0 = _FP8_WO_A_GEMM and DEEPGEMM_SCALE_UE8M0
 
 
+@functools.lru_cache(maxsize=1)
+def _flashinfer_bmm_mxfp8_cudnn_supported() -> bool:
+    if not (_is_cuda and get_platform().is_sm120):
+        return False
+    try:
+        from flashinfer.gemm import bmm_mxfp8
+
+        from sglang.srt.utils import get_device_sm
+
+        return bool(
+            hasattr(bmm_mxfp8, "is_backend_supported")
+            and bmm_mxfp8.is_backend_supported("cudnn", get_device_sm())
+        )
+    except Exception:
+        return False
+
+
+def wo_a_mxfp8_sm120_enabled(
+    quant_config: Optional[QuantizationConfig],
+) -> bool:
+    """Whether SM120 keeps block-32 ue8m0 wo_a weights in native MXFP8 and
+    runs fused inverse-RoPE + FlashInfer cuDNN bmm_mxfp8."""
+    if not (envs.SGLANG_OPT_FP8_WO_A_GEMM.get() and isinstance(quant_config, Fp8Config)):
+        return False
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    return (
+        quant_config.weight_block_size == [32, 32]
+        and getattr(quant_config, "scale_fmt", None) == "ue8m0"
+        and not is_batch_invariant_mode_enabled()
+        and _flashinfer_bmm_mxfp8_cudnn_supported()
+    )
+
+
 def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
-    """The fp8 wo_a absorb GEMM (DeepGEMM fp8_einsum, aiter mxscale) takes 128x128
-    block scales, and on ROCm V4.1's 32x32 where _hip allows it; any other layout
-    dequantizes wo_a to bf16 at load."""
-    if not (_FP8_WO_A_GEMM and isinstance(quant_config, Fp8Config)):
+    """The fp8 wo_a absorb GEMM (DeepGEMM fp8_einsum, aiter mxscale, SM120
+    cuDNN bmm_mxfp8) takes 128x128 block scales, and V4.1's 32x32 ue8m0 on
+    ROCm or SM120; any other layout dequantizes wo_a to bf16 at load."""
+    if not (envs.SGLANG_OPT_FP8_WO_A_GEMM.get() and isinstance(quant_config, Fp8Config)):
         return False
     block = quant_config.weight_block_size
-    return block == [128, 128] or (
-        block == [32, 32] and _is_hip and _hip.wo_a_fp8_block32_enabled()
+    deepgemm_block128_ok = block == [128, 128] and not (
+        _is_cuda and get_platform().is_sm120 and not DEEPGEMM_SCALE_UE8M0
+    )
+    return (
+        deepgemm_block128_ok
+        or (block == [32, 32] and _is_hip and _hip.wo_a_fp8_block32_enabled())
+        or wo_a_mxfp8_sm120_enabled(quant_config)
     )
 
 
@@ -1145,6 +1184,8 @@ class MqaAttentionBase(nn.Module):
 
         self.fuse_wqa_wkv = fuse
         self.wo_a_fp8 = fp8
+        self.wo_a_mxfp8_sm120 = fp8 and wo_a_mxfp8_sm120_enabled(quant_config)
+        self._wo_a_mxfp8_bmm_scale: Optional[torch.Tensor] = None
 
         self.attn_sink = nn.Parameter(torch.empty(self.n_heads, dtype=torch.float32))
         self._attn_sink_local: Optional[torch.Tensor] = None
@@ -1279,7 +1320,10 @@ class MqaAttentionBase(nn.Module):
         ok = (
             isinstance(quant_method, Fp8LinearMethod)
             and quant_method.mxfp8_dense_backend
-            == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
+            in (
+                Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL,
+                Mxfp8DenseGemmBackend.FLASHINFER_CUTLASS,
+            )
             and (
                 quant_method.use_mxfp8
                 or (quant_method.block_fp8_as_mxfp8 and self.wo_b.block_fp8_mxfp8_ready)
@@ -1436,7 +1480,10 @@ class MqaAttentionBase(nn.Module):
             and q.shape[1] == 1280
             and q.stride(1) == 1
             and getattr(method, "mxfp8_dense_backend", None)
-            == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
+            in (
+                Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL,
+                Mxfp8DenseGemmBackend.FLASHINFER_CUTLASS,
+            )
             and (
                 getattr(method, "use_mxfp8", False)
                 or getattr(self.wq_b, "block_fp8_mxfp8_ready", False)
@@ -1669,6 +1716,7 @@ class MQALayer(MqaAttentionBase):
         self.use_fused_rope_quant = (
             envs.SGLANG_OPT_FP8_WO_A_FUSED_INVROPE.get()
             and self.wo_a_fp8
+            and not self.wo_a_mxfp8_sm120
             and _FP8_WO_A_UE8M0
             and not _is_npu
             and not _is_hip
@@ -3216,6 +3264,27 @@ class MQALayer(MqaAttentionBase):
                 G,
                 self.wo_a.weight.view(G, self.o_lora_rank, -1),
                 self.wo_a.weight_scale_inv.data,
+            )
+        elif (
+            self.wo_a_mxfp8_sm120
+            and self._wo_a_mxfp8_bmm_scale is not None
+            and o.dtype == torch.bfloat16
+            and o.shape[-1] == 512
+            and self.qk_rope_head_dim == 64
+            and (self.n_local_heads * self.head_dim) % (self.n_local_groups * 512) == 0
+        ):
+            from sglang.kernels.ops.attention.dsv4.wo_a_mxfp8_sm120 import (
+                apply_wo_a_mxfp8_sm120,
+            )
+
+            o = apply_wo_a_mxfp8_sm120(
+                o,
+                self.wo_a.weight,
+                self._wo_a_mxfp8_bmm_scale,
+                num_groups=self.n_local_groups,
+                o_lora_rank=self.o_lora_rank,
+                freqs_cis=self.freqs_cis if inv_rope is None else None,
+                positions=positions if inv_rope is None else None,
             )
         else:
             fuse_mxfp8_quant = (
@@ -5425,10 +5494,17 @@ class DeepseekV4ForCausalLM(
             return 0
         from flashinfer.fused_moe.utils import map_to_hybrid_bucket_uncapped
 
+        cp_size = get_parallel().attn_cp_size
+        if cp_size > 1:
+            num_tokens = (num_tokens + cp_size - 1) // cp_size
+        raw_num_tokens = num_tokens
         num_tokens = map_to_hybrid_bucket_uncapped(num_tokens)
+        is_sm120 = get_platform().is_sm120
         seen = set()
         # The backbone excludes vision and lm_head, whose prefill shapes differ.
         for layer in self.model.modules():
+            if getattr(layer, "keep_plain_weight_layout", False):
+                continue
             method = getattr(layer, "quant_method", None)
             if not isinstance(method, Fp8LinearMethod):
                 continue
@@ -5440,7 +5516,9 @@ class DeepseekV4ForCausalLM(
                 # No swizzled MXFP8 scale buffer: these kept the block-FP8 fallback.
                 continue
             backend = method.mxfp8_dense_backend
-            if backend is None or not backend.is_flashinfer_cutedsl():
+            if backend is None or not (
+                backend.is_flashinfer_cutedsl() or backend.is_flashinfer_cutlass()
+            ):
                 continue
             if method.block_fp8_as_mxfp8:
                 # Deterministic execution keeps its pinned tactic.
@@ -5467,13 +5545,69 @@ class DeepseekV4ForCausalLM(
             )
             method.apply(layer, x)
             del x
-        if seen:
+            # On SM120, large compute-bound shapes route M >= 4096 to cuDNN and
+            # M < 4096 to CUTLASS; tune the M < 4096 CUTLASS buckets too so
+            # low-concurrency high-hit prefill (e.g. M ~ 1600) hits tuned tactics.
+            if (
+                is_sm120
+                and backend.is_flashinfer_cutlass()
+                and num_tokens >= 4096
+                and weight.shape[0] >= 1792
+                and weight.shape[1] >= 5120
+            ):
+                x_small = torch.zeros(
+                    (2048, weight.shape[1]),
+                    dtype=dtype,
+                    device=weight.device,
+                )
+                method.apply(layer, x_small)
+                del x_small
+
+        # Autotune SM120 cuDNN MXFP8 batched GEMM for wo_a.
+        seen_wo_a = set()
+        if is_sm120 and self.wo_a_fp8:
+            from flashinfer.gemm import bmm_mxfp8
+
+            m_pad = ((raw_num_tokens + 127) // 128) * 128
+            for layer in self.model.modules():
+                if not getattr(layer, "wo_a_mxfp8_sm120", False):
+                    continue
+                b_scale = getattr(layer, "_wo_a_mxfp8_bmm_scale", None)
+                if b_scale is None:
+                    continue
+                g = layer.n_local_groups
+                r = layer.o_lora_rank
+                d = layer.wo_a.weight.shape[1]
+                key = (g, r, d, dtype)
+                if key in seen_wo_a:
+                    continue
+                seen_wo_a.add(key)
+                dev = layer.wo_a.weight.device
+                a_q = torch.zeros((m_pad, g, d), dtype=torch.float8_e4m3fn, device=dev)
+                a_sf = torch.zeros(
+                    (g * m_pad * (d // 32),), dtype=torch.uint8, device=dev
+                )
+                out_tm = torch.empty((m_pad, g, r), dtype=dtype, device=dev)
+                bmm_mxfp8(
+                    a_q.transpose(0, 1),
+                    layer.wo_a.weight.view(g, r, d).transpose(1, 2),
+                    a_sf,
+                    b_scale,
+                    dtype,
+                    out=out_tm.transpose(0, 1),
+                    backend="cudnn",
+                )
+                del a_q, a_sf, out_tm
+
+        total = len(seen) + len(seen_wo_a)
+        if total:
             logger.info(
-                "FlashInfer prefill autotune: %d MXFP8 weight layouts at M=%d.",
+                "FlashInfer prefill autotune: %d MXFP8 weight layouts (+%d wo_a BMM) at M=%d.",
                 len(seen),
+                len(seen_wo_a),
                 num_tokens,
             )
-        return len(seen)
+        return total
 
     @property
     def routed_experts_weights_of_layer(self):
@@ -5749,8 +5883,7 @@ class DeepseekV4ForCausalLM(
         return output
 
     def _setup_fp8_wo_a_scales(self, is_nextn: bool) -> None:
-        if _FP8_WO_A_UE8M0:
-            from deep_gemm import transform_sf_into_required_layout
+        transform_sf_into_required_layout = None
 
         if is_nextn:
             layers = [self.model.decoder]
@@ -5766,6 +5899,18 @@ class DeepseekV4ForCausalLM(
             G = attn.n_local_groups
             R = attn.o_lora_rank
             D = attn.wo_a.weight.shape[1]
+
+            if getattr(attn, "wo_a_mxfp8_sm120", False):
+                from sglang.kernels.ops.attention.dsv4.wo_a_mxfp8_sm120 import (
+                    prepare_wo_a_mxfp8_weight_scales_sm120,
+                )
+
+                attn._wo_a_mxfp8_bmm_scale = prepare_wo_a_mxfp8_weight_scales_sm120(
+                    attn.wo_a.weight_scale_inv.data, G, R, D
+                )
+                if hasattr(attn.wo_a, "weight_scale_inv_swizzled"):
+                    attn.wo_a.weight_scale_inv_swizzled = None
+                continue
 
             if _wo_a_weight_scale_to_e8m0 is not None:
                 # ROCm: aiter's mxscale GEMM reads uint8 e8m0 block scales, and
@@ -5792,6 +5937,8 @@ class DeepseekV4ForCausalLM(
 
             raw_scale = attn.wo_a.weight_scale_inv.data.view(G, R // 128, D // 128)
             if _FP8_WO_A_UE8M0:
+                if transform_sf_into_required_layout is None:
+                    from deep_gemm import transform_sf_into_required_layout
                 attn.wo_a.weight_scale_inv.data = transform_sf_into_required_layout(
                     raw_scale,
                     mn=R,
